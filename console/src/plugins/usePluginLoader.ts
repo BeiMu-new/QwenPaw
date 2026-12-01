@@ -7,6 +7,7 @@ import { subscribeToPluginChanges } from "../utils/pluginChangeEvents";
 import { harnessRegistry, refreshHarnessCatalog } from "./harnesses";
 import { loadHostUiDependencies } from "./hostUiDependencies";
 import {
+  clearPluginSdkDeclaration,
   replacePluginSdkDeclarations,
   setPluginSdkDeclaration,
 } from "./registry/pluginSdk";
@@ -165,9 +166,13 @@ export interface PluginCatalog {
 }
 
 /** @internal exported so the out-of-order catalog test can drive two lists. */
-export async function fetchFrontendPlugins(
-  expectedEpoch?: number,
-): Promise<PluginCatalog> {
+/**
+ * Fetch the plugin list, refusing to act for a caller from a previous
+ * generation. Internal: `expectedEpoch` exists so a load started before a test
+ * reset cannot advance the request counter that the next case measures
+ * against.
+ */
+async function fetchCatalog(expectedEpoch?: number): Promise<PluginCatalog> {
   const epoch = loaderEpoch;
   // A caller from a previous generation must not advance the request counter:
   // it would supersede the current caller's own list and make that list look
@@ -213,6 +218,11 @@ export async function fetchFrontendPlugins(
   })();
   latestCatalogRequestInFlight = { requestId, promise };
   return promise;
+}
+
+/** Fetch the plugin list with the signature callers already use. */
+export async function fetchFrontendPlugins(): Promise<PluginCatalog> {
+  return fetchCatalog();
 }
 
 function canExecute(plugin: FrontendPluginInfo): boolean {
@@ -326,21 +336,13 @@ async function executePluginScript(
     });
   }
   // `route.add` refuses a duplicate id, so a forced reload has to clear the old
-  // registrations before the new entry can register. They are snapshotted first
-  // and put back if the import fails: a broken bundle — a syntax error, a
-  // missing export, a CSP rejection — must not cost the user the build that is
-  // running right now.
-  const previousRoutes = options.force
-    ? routeRegistry
-        .snapshot()
-        .filter((route) => route.source === plugin.id)
-        .map((route) => ({
-          id: route.id,
-          path: route.path,
-          component: route.Component,
-        }))
-    : [];
-  if (options.force) removePluginRuntime(plugin.id);
+  // registrations before the new entry can register. Failing after this point
+  // leaves the plugin uninstalled rather than half-updated: restoring the old
+  // routes would mean re-registering them against a `route.add` that refuses
+  // duplicates, and a snapshot cannot carry `meta` and `caseSensitive` back
+  // faithfully. An uninstalled plugin is a state the UI already knows how to
+  // show; a plugin with some of its routes back is not.
+  if (options.force) dropRuntime(plugin.id);
   const blobUrl = URL.createObjectURL(
     new Blob([source], { type: "application/javascript" }),
   );
@@ -348,7 +350,11 @@ async function executePluginScript(
     await import(/* @vite-ignore */ blobUrl);
     executedPluginIds.add(plugin.id);
   } catch (error) {
-    for (const route of previousRoutes) routeRegistry.add(plugin.id, route);
+    // Nothing ran, so nothing should still advertise this plugin's SDK. The
+    // declaration was installed above for the record about to be evaluated;
+    // keeping it after a failed import would answer capability checks for a
+    // plugin that is not installed.
+    clearPluginSdkDeclaration(plugin.id);
     throw error;
   } finally {
     URL.revokeObjectURL(blobUrl);
@@ -363,7 +369,7 @@ export async function loadAllPlugins(): Promise<PluginLoadSummary> {
   let superseded = false;
   const epoch = loaderEpoch;
   try {
-    const catalog = await fetchFrontendPlugins(epoch);
+    const catalog = await fetchCatalog(epoch);
     // A newer list request superseded this one — a hot reload may have already
     // installed some of these ids from that list. Re-running them would hand
     // `executePluginScript` an older SDK declaration for the same id and
@@ -442,7 +448,7 @@ function loadFrontendPlugin(
   // let a stale caller advance the request counter.
   const epoch = loaderEpoch;
   const promise = (async () => {
-    const catalog = await fetchFrontendPlugins(epoch);
+    const catalog = await fetchCatalog(epoch);
     // Wait for whichever request superseded this one and read its records
     // instead of issuing another list request: a new request here would
     // supersede whatever some other reload is waiting on, which is exactly how
@@ -528,11 +534,11 @@ function loadFrontendPlugin(
         throw new Error(`PawApp ${pluginId} did not register its app route`);
       }
     } catch (error) {
-      // A superseded attempt never replaced the running plugin, so its runtime
-      // must stay in place. Neither should a failed attempt tear down a plugin
-      // that was already running: a broken new entry says nothing about the
-      // build that is live right now, and removing it turned a flaky network or
-      // one bad bundle into a missing plugin.
+      // `wasRunning` covers only the window before the import: a failed entry
+      // request or a failed dependency load never touched the running plugin,
+      // so leaving it alone is the honest outcome. Once the import starts, the
+      // runtime is already gone and a failure must leave the plugin uninstalled
+      // — restoring half of it would be worse than a clean absence.
       if (!(error instanceof PluginLoadSuperseded) && !wasRunning) {
         dropRuntime(pluginId);
       }
@@ -609,14 +615,18 @@ export function reloadFrontendPlugin(pluginId: string): Promise<boolean> {
  * machine.
  */
 export async function __flushLoads(): Promise<void> {
+  let awaitedRequestId = -1;
   for (let attempt = 0; attempt < 5; attempt += 1) {
+    const request = latestCatalogRequestInFlight;
+    if (
+      !loadingPlugins.size &&
+      (!request || request.requestId === awaitedRequestId)
+    )
+      return;
     const pending: Promise<unknown>[] = [...loadingPlugins.values()];
-    if (latestCatalogRequestInFlight) {
-      pending.push(latestCatalogRequestInFlight.promise);
-    }
-    if (!pending.length) return;
+    if (request) pending.push(request.promise);
     await Promise.allSettled(pending);
-    if (!loadingPlugins.size && !latestCatalogRequestInFlight) return;
+    awaitedRequestId = request ? request.requestId : awaitedRequestId;
   }
 }
 

@@ -22,6 +22,9 @@ vi.mock("./hostUiDependencies", () => ({
 const originalCreateObjectUrl = URL.createObjectURL;
 const originalRevokeObjectUrl = URL.revokeObjectURL;
 
+/** Module-wide, so two cases cannot share a cached data URL. */
+let blobSeq = 0;
+
 function jsonResponse(value: unknown): Response {
   return new Response(JSON.stringify(value), {
     status: 200,
@@ -81,11 +84,12 @@ describe("frontend plugin loader superseded reloads", () => {
       .__registerRoute;
   });
 
-  it("keeps the running plugin when the new entry throws on import", async () => {
-    // A reload is not supposed to lose the working build just because the new
-    // one is broken. A 500 on the entry is the easy case; a bundle that loads
-    // and then throws — a syntax error, a missing export, a CSP rejection — is
-    // the common one, and it fails *after* the runtime would have been dropped.
+  it("leaves the plugin uninstalled when the new entry throws on import", async () => {
+    // Once the import starts, the old registrations are already gone — a forced
+    // reload has to clear them because `route.add` refuses a duplicate id. If
+    // the new bundle then throws (a syntax error, a missing export, a CSP
+    // rejection), the honest state is "uninstalled": half-restored routes would
+    // leave the app in a shape the UI has no way to describe.
     let listCalls = 0;
     let entryFetches = 0;
     const fetchMock = vi.spyOn(globalThis, "fetch");
@@ -93,12 +97,12 @@ describe("frontend plugin loader superseded reloads", () => {
       const url = String(input);
       if (url.includes("/files/")) {
         entryFetches += 1;
-        if (entryFetches === 1) {
-          return new Response('globalThis.__registerRoute("A");', {
-            status: 200,
-          });
-        }
-        return new Response('throw new Error("boom");', { status: 200 });
+        return new Response(
+          entryFetches === 1
+            ? 'globalThis.__registerRoute("A");'
+            : 'throw new Error("boom");',
+          { status: 200 },
+        );
       }
       if (url.includes("/frontend_plugin")) {
         listCalls += 1;
@@ -110,15 +114,14 @@ describe("frontend plugin loader superseded reloads", () => {
     });
 
     URL.createObjectURL = vi.fn(() => {
-      // Each call must be distinct, or the module cache serves the first body
-      // and the throwing entry never runs.
       const body =
         entryFetches === 1
           ? 'globalThis.__registerRoute("A");'
           : 'throw new Error("boom");';
-      return `data:text/javascript,${encodeURIComponent(
-        body,
-      )}//${entryFetches}`;
+      // Each call must be distinct, or the module cache serves the first body
+      // and the throwing entry never runs.
+      blobSeq += 1;
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
     });
 
     await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
@@ -127,10 +130,50 @@ describe("frontend plugin loader superseded reloads", () => {
 
     await expect(reloadFrontendPlugin("A")).rejects.toThrow(/boom/);
 
-    // The entry that was live before the attempt is still live, and its
-    // declaration was not replaced by the failed one.
+    // Uninstalled, and nothing left claiming otherwise.
+    expect(routeRegistry.snapshot()).toEqual([]);
+    expect(getPluginSdkDeclaration("A")).toBeUndefined();
+    expect(listCalls).toBeGreaterThan(1);
+    expect(entryFetches).toBeGreaterThan(1);
+  });
+
+  it("keeps the running plugin when the new entry cannot be fetched", async () => {
+    // Before the import, nothing has been torn down. A 500 on the entry request
+    // says nothing about the build that is running, so that build stays — and
+    // so does its declaration. Only a failure *after* the import starts leaves
+    // the plugin uninstalled.
+    let entryFetches = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) {
+        entryFetches += 1;
+        if (entryFetches === 1) {
+          return new Response('globalThis.__registerRoute("A");', {
+            status: 200,
+          });
+        }
+        return new Response("nope", { status: 500 });
+      }
+      if (url.includes("/frontend_plugin")) return jsonResponse(RECORD);
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    URL.createObjectURL = vi.fn(() => {
+      const body = 'globalThis.__registerRoute("A");';
+      blobSeq += 1;
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
+    expect(routeRegistry.snapshot().map((row) => row.source)).toEqual(["A"]);
+
+    await expect(reloadFrontendPlugin("A")).rejects.toThrow(/500/);
+
+    // The attempt never reached the import, so the live build is untouched.
     expect(routeRegistry.snapshot().map((row) => row.source)).toEqual(["A"]);
     expect(getPluginSdkDeclaration("A")?.version).toBe("1.2.0");
-    expect(listCalls).toBeGreaterThan(1);
   });
 });

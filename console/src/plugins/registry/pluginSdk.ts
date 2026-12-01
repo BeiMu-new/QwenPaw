@@ -63,6 +63,17 @@ export function getPluginSdkDeclaration(
   return declarations.get(pluginId);
 }
 
+/**
+ * Drop one plugin's declaration.
+ *
+ * Used when a plugin stops being installed: a failed import leaves nothing
+ * running, so leaving its declaration behind would keep answering capability
+ * checks for a plugin that is not there.
+ */
+export function clearPluginSdkDeclaration(id: string): void {
+  declarations.delete(id);
+}
+
 export function clearPluginSdkDeclarations(): void {
   declarations.clear();
 }
