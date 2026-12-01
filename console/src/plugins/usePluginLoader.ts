@@ -56,6 +56,18 @@ let loaderEpoch = 0;
 const executedPluginIds = new Set<string>();
 
 /**
+ * Plugin ids whose entry script is being evaluated right now.
+ *
+ * A forced reload drops the runtime before it imports, so the id is briefly in
+ * neither `executedPluginIds` nor a runtime. A list that arrives inside that
+ * window must still treat the plugin as live: seeding its declaration from the
+ * list would overwrite the one installed for the build being imported, and the
+ * build that finally runs would then answer capability checks as a different
+ * version.
+ */
+const pendingImports = new Set<string>();
+
+/**
  * Remove a plugin's runtime and forget that it ever ran.
  *
  * `executedPluginIds` is the `keep` list for SDK declarations, so it has to mean
@@ -208,13 +220,17 @@ async function fetchCatalog(expectedEpoch?: number): Promise<PluginCatalog> {
       // declaration when the new build is about to be evaluated.
       replacePluginSdkDeclarations(
         plugins
-          .filter((plugin) => !executedPluginIds.has(plugin.id))
+          .filter(
+            (plugin) =>
+              !executedPluginIds.has(plugin.id) &&
+              !pendingImports.has(plugin.id),
+          )
           .map((plugin) => ({
             id: plugin.id,
             sdkVersion: plugin.sdk_version,
             sdkCapabilities: plugin.sdk_capabilities,
           })),
-        { keep: [...executedPluginIds] },
+        { keep: [...executedPluginIds, ...pendingImports] },
       );
       latestRecords.clear();
       for (const plugin of plugins) {
@@ -316,11 +332,12 @@ async function executePluginScript(
   const entryUrl = resolveUrl(plugin.id, plugin.frontend_entry!);
   const response = await fetch(entryUrl, { headers: authHeaders() });
   if (!response.ok) {
-    // The catalog can swap a plugin's entry while the old one is in flight.
-    // When the newest record points somewhere else, retry with that record
-    // instead of reporting a 404 for a URL nobody should use anymore.
-    const newer = latestRecords.get(plugin.id);
-    if (newer && newer.frontend_entry !== plugin.frontend_entry) return false;
+    // The catalog can move or remove a plugin while its old entry is in
+    // flight. Judge the response against the same definition the 200 path
+    // uses: a record the newest list has moved past says nothing about what is
+    // running, so the caller retries with the settled records instead of
+    // tearing the plugin down over a URL nobody should use anymore.
+    if (!isCurrentDefinition(plugin)) return false;
     throw new Error(`HTTP ${response.status} for ${entryUrl}`);
   }
 
@@ -370,6 +387,7 @@ async function executePluginScript(
   const blobUrl = URL.createObjectURL(
     new Blob([source], { type: "application/javascript" }),
   );
+  pendingImports.add(plugin.id);
   try {
     await import(/* @vite-ignore */ blobUrl);
     executedPluginIds.add(plugin.id);
@@ -384,9 +402,14 @@ async function executePluginScript(
       // Nothing was torn down, so the running build keeps the declaration it
       // had. A non-forced re-run of an installed plugin lands here.
       setPluginSdkDeclaration(plugin.id, previous);
+    } else {
+      // The running build never declared an SDK. Leave it that way: the
+      // declaration written above belongs to the attempt that failed.
+      clearPluginSdkDeclaration(plugin.id);
     }
     throw error;
   } finally {
+    pendingImports.delete(plugin.id);
     URL.revokeObjectURL(blobUrl);
   }
   return true;
@@ -677,6 +700,7 @@ export function resetPawAppLoaderForTests(): void {
   loaderEpoch += 1;
   loadingPlugins.clear();
   executedPluginIds.clear();
+  pendingImports.clear();
   latestRecords.clear();
   stopChanges?.();
   stopChanges = undefined;

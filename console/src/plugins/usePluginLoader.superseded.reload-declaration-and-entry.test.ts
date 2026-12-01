@@ -6,6 +6,7 @@ import { harnessRegistry } from "./harnesses";
 import { loadHostUiDependencies } from "./hostUiDependencies";
 import {
   __flushLoads,
+  ensureFrontendPlugin,
   fetchFrontendPlugins,
   loadAllPlugins,
   reloadFrontendPlugin,
@@ -96,6 +97,7 @@ describe("frontend plugin loader: the running build owns the declaration", () =>
     URL.revokeObjectURL = originalRevokeObjectUrl;
     delete (globalThis as typeof globalThis & { __registerRoute?: unknown })
       .__registerRoute;
+    delete (globalThis as typeof globalThis & { __hold?: unknown }).__hold;
   });
 
   it("keeps the running build's declaration when the replacement never loads", async () => {
@@ -258,6 +260,159 @@ describe("frontend plugin loader: the running build owns the declaration", () =>
     expect(entryRequests.some((url) => url.includes("/files/null"))).toBe(
       false,
     );
+    expect(routeRegistry.snapshot()).toEqual([]);
+    expect(getPluginSdkDeclaration("A")).toBeUndefined();
+  });
+
+  it("keeps the declaration of the build being imported when a list lands mid-import", async () => {
+    // Reviewer repro: a forced reload has already dropped the runtime, so the
+    // id is briefly absent from `executedPluginIds` while the new build is
+    // being evaluated. A list that lands in that window used to seed its own
+    // declaration over the one installed for the build being imported, and the
+    // build that finally ran answered capability checks as another version.
+    let releaseEntry!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseEntry = resolve;
+    });
+    (
+      globalThis as typeof globalThis & { __hold?: () => Promise<void> }
+    ).__hold = () => held;
+
+    let listCalls = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return new Response(REGISTER_A);
+      if (url.includes("/frontend_plugin")) {
+        listCalls += 1;
+        if (listCalls === 1) return jsonResponse(build("1.0.0"));
+        if (listCalls === 2) return jsonResponse(build("1.1.0"));
+        return jsonResponse(build("2.0.0"));
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    let stage = 0;
+    URL.createObjectURL = vi.fn(() => {
+      stage += 1;
+      // `blobSeq` is module-wide: a per-test counter produced identical data
+      // URLs across cases, and the module cache then served the earlier body
+      // instead of running this case's entry.
+      blobSeq += 1;
+      const body =
+        stage === 1
+          ? REGISTER_A
+          : 'globalThis.__registerRoute("A"); await globalThis.__hold?.();';
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
+    expect(getPluginSdkDeclaration("A")?.version).toBe("1.0.0");
+
+    const reloadA = reloadFrontendPlugin("A");
+    // Let the reload reach the import and park there.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The catalog moves to 2.0.0 while 1.1.0 is still being evaluated.
+    await fetchFrontendPlugins();
+    releaseEntry();
+
+    await expect(reloadA).resolves.toBe(true);
+    // The build that ran is 1.1.0, so its declaration is the one in force.
+    expect(getPluginSdkDeclaration("A")?.version).toBe("1.1.0");
+  });
+
+  it('returns to "no declaration" when a non-forced re-run fails', async () => {
+    // Reviewer repro: the running build declares nothing and the replacement
+    // declares `themeTokens`. `ensureFrontendPlugin` leaves the running build
+    // alone when the import fails, so its declaration has to be the one it had
+    // — not the one this failed attempt wrote.
+    let listCalls = 0;
+    let entryCalls = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) {
+        entryCalls += 1;
+        return entryCalls === 1
+          ? new Response(REGISTER_A, { status: 200 })
+          : new Response('throw new Error("boom");', { status: 200 });
+      }
+      if (url.includes("/frontend_plugin")) {
+        listCalls += 1;
+        if (listCalls === 1)
+          return jsonResponse([
+            { ...plugin("A", "app"), frontend_entry: "dist/1.0.0.js" },
+          ]);
+        return jsonResponse(build("1.2.0"));
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    let stage = 0;
+    URL.createObjectURL = vi.fn(() => {
+      stage += 1;
+      blobSeq += 1;
+      const body = stage === 1 ? REGISTER_A : 'throw new Error("boom");';
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
+    expect(getPluginSdkDeclaration("A")).toBeUndefined();
+
+    await expect(ensureFrontendPlugin("A")).rejects.toThrow(/boom/);
+
+    expect(routeRegistry.snapshot().map((row) => row.path)).toEqual([
+      "/apps/A",
+    ]);
+    expect(getPluginSdkDeclaration("A")).toBeUndefined();
+  });
+
+  it("uninstalls when the newest list drops the plugin while its old entry 404s", async () => {
+    // Reviewer repro: the newest list no longer carries A while A's old entry
+    // is in flight, and that entry answers 404. The 200 path already treats a
+    // record the newest list dropped as "not installed"; the error path now
+    // reaches the same conclusion instead of reporting a 404 and keeping the
+    // old route.
+    let releaseOld!: (response: Response) => void;
+    const heldOld = new Promise<Response>((resolve) => {
+      releaseOld = resolve;
+    });
+    let entryCalls = 0;
+    let listCalls = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) {
+        entryCalls += 1;
+        if (entryCalls === 1) return new Response(REGISTER_A, { status: 200 });
+        return heldOld;
+      }
+      if (url.includes("/frontend_plugin")) {
+        listCalls += 1;
+        if (listCalls === 3) return jsonResponse([]);
+        return jsonResponse(build("1.0.0"));
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
+    expect(routeRegistry.snapshot().map((row) => row.path)).toEqual([
+      "/apps/A",
+    ]);
+
+    const reloadA = reloadFrontendPlugin("A");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The newest list no longer carries A, then the old entry 404s.
+    await fetchFrontendPlugins();
+    releaseOld(new Response("gone", { status: 404 }));
+
+    await expect(reloadA).resolves.toBe(true);
     expect(routeRegistry.snapshot()).toEqual([]);
     expect(getPluginSdkDeclaration("A")).toBeUndefined();
   });
