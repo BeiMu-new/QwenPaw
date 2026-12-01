@@ -98,6 +98,8 @@ describe("frontend plugin loader: the running build owns the declaration", () =>
     delete (globalThis as typeof globalThis & { __registerRoute?: unknown })
       .__registerRoute;
     delete (globalThis as typeof globalThis & { __hold?: unknown }).__hold;
+    delete (globalThis as typeof globalThis & { __entered?: unknown })
+      .__entered;
   });
 
   it("keeps the running build's declaration when the replacement never loads", async () => {
@@ -274,9 +276,16 @@ describe("frontend plugin loader: the running build owns the declaration", () =>
     const held = new Promise<void>((resolve) => {
       releaseEntry = resolve;
     });
-    (
-      globalThis as typeof globalThis & { __hold?: () => Promise<void> }
-    ).__hold = () => held;
+    let enteredEntry!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredEntry = resolve;
+    });
+    const hooks = globalThis as typeof globalThis & {
+      __hold?: () => Promise<void>;
+      __entered?: () => void;
+    };
+    hooks.__hold = () => held;
+    hooks.__entered = enteredEntry;
 
     let listCalls = 0;
     const fetchMock = vi.spyOn(globalThis, "fetch");
@@ -304,7 +313,7 @@ describe("frontend plugin loader: the running build owns the declaration", () =>
       const body =
         stage === 1
           ? REGISTER_A
-          : 'globalThis.__registerRoute("A"); await globalThis.__hold?.();';
+          : 'globalThis.__registerRoute("A"); globalThis.__entered?.(); await globalThis.__hold?.();';
       return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
     });
 
@@ -312,8 +321,9 @@ describe("frontend plugin loader: the running build owns the declaration", () =>
     expect(getPluginSdkDeclaration("A")?.version).toBe("1.0.0");
 
     const reloadA = reloadFrontendPlugin("A");
-    // Let the reload reach the import and park there.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Wait for the entry to start evaluating, rather than sleeping a fixed
+    // interval and hoping it got there.
+    await entered;
     // The catalog moves to 2.0.0 while 1.1.0 is still being evaluated.
     await fetchFrontendPlugins();
     releaseEntry();
@@ -415,5 +425,77 @@ describe("frontend plugin loader: the running build owns the declaration", () =>
     await expect(reloadA).resolves.toBe(true);
     expect(routeRegistry.snapshot()).toEqual([]);
     expect(getPluginSdkDeclaration("A")).toBeUndefined();
+  });
+
+  it("does not let a failed startup import roll back a reload's declaration", async () => {
+    // Reviewer repro (pre-existing): the startup load imports A directly and a
+    // hot reload for the same id runs concurrently — the existing contract
+    // allows that, because a late response must never overwrite a newer build.
+    // When the older startup script failed afterwards, its rollback put 1.2.0
+    // back over the 2.0.0 the reload had just installed: new routes, old
+    // declaration.
+    let releaseStartup!: () => void;
+    const startupGate = new Promise<void>((resolve) => {
+      releaseStartup = resolve;
+    });
+    let enteredStartup!: () => void;
+    const startupEntered = new Promise<void>((resolve) => {
+      enteredStartup = resolve;
+    });
+    const hooks = globalThis as typeof globalThis & {
+      __holdStartup?: () => Promise<void>;
+      __enteredStartup?: () => void;
+    };
+    hooks.__holdStartup = () => startupGate;
+    hooks.__enteredStartup = enteredStartup;
+
+    let listCalls = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return new Response(REGISTER_A);
+      if (url.includes("/frontend_plugin")) {
+        listCalls += 1;
+        return jsonResponse(listCalls === 1 ? build("1.2.0") : build("2.0.0"));
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    let stage = 0;
+    URL.createObjectURL = vi.fn(() => {
+      stage += 1;
+      blobSeq += 1;
+      const body =
+        stage === 1
+          ? 'globalThis.__registerRoute("A"); globalThis.__enteredStartup?.(); ' +
+            'await globalThis.__holdStartup?.(); throw new Error("startup boom");'
+          : REGISTER_A;
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    const startup = loadAllPlugins();
+    await startupEntered;
+
+    // The reload installs 2.0.0 while the older startup script is still
+    // parked. That is the existing contract: a hot reload overtakes a stale
+    // startup response.
+    await expect(reloadFrontendPlugin("A")).resolves.toBe(true);
+    expect(getPluginSdkDeclaration("A")?.version).toBe("2.0.0");
+
+    // Now the older script fails. Its rollback must not touch the declaration
+    // the reload installed.
+    releaseStartup();
+    await startup;
+    expect(getPluginSdkDeclaration("A")?.version).toBe("2.0.0");
+    expect(routeRegistry.snapshot().map((row) => row.path)).toEqual([
+      "/apps/A",
+    ]);
+
+    delete (globalThis as typeof globalThis & { __holdStartup?: unknown })
+      .__holdStartup;
+    delete (globalThis as typeof globalThis & { __enteredStartup?: unknown })
+      .__enteredStartup;
   });
 });

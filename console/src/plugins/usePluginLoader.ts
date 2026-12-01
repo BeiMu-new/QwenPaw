@@ -376,14 +376,34 @@ async function executePluginScript(
   }
   // Install the declaration after the drop: `dropRuntime` withdraws it along
   // with the runtime, and the new build needs it before its script runs.
-  if (plugin.sdk_version) {
-    setPluginSdkDeclaration(plugin.id, {
-      version: plugin.sdk_version,
-      capabilities: plugin.sdk_capabilities ?? [],
-    });
+  const written = plugin.sdk_version
+    ? {
+        version: plugin.sdk_version,
+        capabilities: [...(plugin.sdk_capabilities ?? [])],
+      }
+    : undefined;
+  if (written) {
+    setPluginSdkDeclaration(plugin.id, written);
   } else {
     clearPluginSdkDeclaration(plugin.id);
   }
+  /**
+   * Whether the declaration in force is still the one this attempt wrote.
+   *
+   * A reload can install its own declaration while this script is running. A
+   * rollback that ignored that would undo the newer build's declaration, which
+   * is how an older startup import used to overwrite a hot reload's version.
+   */
+  const stillOurs = (): boolean => {
+    const current = getPluginSdkDeclaration(plugin.id);
+    if (!written) return current === undefined;
+    if (!current) return false;
+    return (
+      current.version === written.version &&
+      [...current.capabilities].sort().join("\u0000") ===
+        [...written.capabilities].sort().join("\u0000")
+    );
+  };
   const blobUrl = URL.createObjectURL(
     new Blob([source], { type: "application/javascript" }),
   );
@@ -400,12 +420,13 @@ async function executePluginScript(
       dropRuntime(plugin.id);
     } else if (previous) {
       // Nothing was torn down, so the running build keeps the declaration it
-      // had. A non-forced re-run of an installed plugin lands here.
-      setPluginSdkDeclaration(plugin.id, previous);
+      // had — unless another load has already replaced it.
+      if (stillOurs()) setPluginSdkDeclaration(plugin.id, previous);
     } else {
       // The running build never declared an SDK. Leave it that way: the
-      // declaration written above belongs to the attempt that failed.
-      clearPluginSdkDeclaration(plugin.id);
+      // declaration written above belongs to the attempt that failed, and is
+      // ours to take back only while it is still in force.
+      if (stillOurs()) clearPluginSdkDeclaration(plugin.id);
     }
     throw error;
   } finally {
