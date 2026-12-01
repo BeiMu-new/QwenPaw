@@ -498,4 +498,167 @@ describe("frontend plugin loader: the running build owns the declaration", () =>
     delete (globalThis as typeof globalThis & { __enteredStartup?: unknown })
       .__enteredStartup;
   });
+
+  it("keeps the in-flight protection until the last import of an id ends", async () => {
+    // Reviewer repro: two imports of A overlap, and they shared one entry in
+    // `pendingImports`. The older one finished first and deleted that id, so a
+    // list refresh no longer knew A was still being evaluated and seeded 3.0.0
+    // over the declaration 2.0.0 was installing.
+    let releaseStartup!: () => void;
+    const startupGate = new Promise<void>((resolve) => {
+      releaseStartup = resolve;
+    });
+    let enteredStartup!: () => void;
+    const startupEntered = new Promise<void>((resolve) => {
+      enteredStartup = resolve;
+    });
+    let releaseReload!: () => void;
+    const reloadGate = new Promise<void>((resolve) => {
+      releaseReload = resolve;
+    });
+    let enteredReload!: () => void;
+    const reloadEntered = new Promise<void>((resolve) => {
+      enteredReload = resolve;
+    });
+    const hooks = globalThis as typeof globalThis & {
+      __holdStartup?: () => Promise<void>;
+      __enteredStartup?: () => void;
+      __holdReload?: () => Promise<void>;
+      __enteredReload?: () => void;
+    };
+    hooks.__holdStartup = () => startupGate;
+    hooks.__enteredStartup = enteredStartup;
+    hooks.__holdReload = () => reloadGate;
+    hooks.__enteredReload = enteredReload;
+
+    let listCalls = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return new Response(REGISTER_A);
+      if (url.includes("/frontend_plugin")) {
+        listCalls += 1;
+        if (listCalls === 1) return jsonResponse(build("1.2.0"));
+        if (listCalls === 2) return jsonResponse(build("2.0.0"));
+        return jsonResponse(build("3.0.0"));
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    let stage = 0;
+    URL.createObjectURL = vi.fn(() => {
+      stage += 1;
+      blobSeq += 1;
+      const body =
+        stage === 1
+          ? 'globalThis.__registerRoute("A"); globalThis.__enteredStartup?.(); ' +
+            'await globalThis.__holdStartup?.(); throw new Error("startup boom");'
+          : 'globalThis.__registerRoute("A"); globalThis.__enteredReload?.(); ' +
+            "await globalThis.__holdReload?.();";
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    const startup = loadAllPlugins();
+    await startupEntered;
+
+    const reload = reloadFrontendPlugin("A");
+    await reloadEntered;
+
+    // The older import fails while the newer one is still evaluating.
+    releaseStartup();
+    await startup;
+
+    // A list refresh lands in that window. A is still importing, so the list
+    // must not seed its declaration.
+    await fetchFrontendPlugins();
+    releaseReload();
+    await expect(reload).resolves.toBe(true);
+
+    expect(getPluginSdkDeclaration("A")?.version).toBe("2.0.0");
+
+    for (const key of [
+      "__holdStartup",
+      "__enteredStartup",
+      "__holdReload",
+      "__enteredReload",
+    ] as const) {
+      delete (globalThis as Record<string, unknown>)[key];
+    }
+  });
+
+  it("tells two imports apart when they declare the same thing", async () => {
+    // Reviewer repro: ownership was decided by comparing the declaration's
+    // contents, so two builds that both declare 2.0.0 + themeTokens looked like
+    // the same writer. The older import then failed and put 1.2.0 back.
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    let enteredSecond!: () => void;
+    const secondEntered = new Promise<void>((resolve) => {
+      enteredSecond = resolve;
+    });
+    const hooks = globalThis as typeof globalThis & {
+      __holdSecond?: () => Promise<void>;
+      __enteredSecond?: () => void;
+    };
+    hooks.__holdSecond = () => secondGate;
+    hooks.__enteredSecond = enteredSecond;
+
+    let listCalls = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return new Response(REGISTER_A);
+      if (url.includes("/frontend_plugin")) {
+        listCalls += 1;
+        return jsonResponse(listCalls === 1 ? build("1.2.0") : build("2.0.0"));
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    let stage = 0;
+    URL.createObjectURL = vi.fn(() => {
+      stage += 1;
+      blobSeq += 1;
+      const body =
+        stage === 1
+          ? REGISTER_A
+          : stage === 2
+          ? 'globalThis.__registerRoute("A"); globalThis.__enteredSecond?.(); ' +
+            'await globalThis.__holdSecond?.(); throw new Error("second boom");'
+          : REGISTER_A;
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    // A runs 1.2.0.
+    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
+    expect(getPluginSdkDeclaration("A")?.version).toBe("1.2.0");
+
+    // The catalog moves to 2.0.0 while that build keeps running.
+    await fetchFrontendPlugins();
+    expect(getPluginSdkDeclaration("A")?.version).toBe("1.2.0");
+
+    // A second startup load evaluates 2.0.0 and parks inside the import.
+    const second = loadAllPlugins();
+    await secondEntered;
+
+    // A reload of the same build (same version and capabilities) finishes.
+    await expect(reloadFrontendPlugin("A")).resolves.toBe(true);
+    expect(getPluginSdkDeclaration("A")?.version).toBe("2.0.0");
+
+    // The older import now fails. Identical contents are not the same writer.
+    releaseSecond();
+    await second;
+    expect(getPluginSdkDeclaration("A")?.version).toBe("2.0.0");
+
+    delete (globalThis as typeof globalThis & { __holdSecond?: unknown })
+      .__holdSecond;
+    delete (globalThis as typeof globalThis & { __enteredSecond?: unknown })
+      .__enteredSecond;
+  });
 });

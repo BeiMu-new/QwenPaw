@@ -56,7 +56,7 @@ let loaderEpoch = 0;
 const executedPluginIds = new Set<string>();
 
 /**
- * Plugin ids whose entry script is being evaluated right now.
+ * Plugin ids whose entry script is being evaluated right now, with a count.
  *
  * A forced reload drops the runtime before it imports, so the id is briefly in
  * neither `executedPluginIds` nor a runtime. A list that arrives inside that
@@ -64,8 +64,22 @@ const executedPluginIds = new Set<string>();
  * list would overwrite the one installed for the build being imported, and the
  * build that finally runs would then answer capability checks as a different
  * version.
+ *
+ * The count matters because two imports of the same id can overlap — a hot
+ * reload may start while the startup load is still evaluating. The first one to
+ * finish must not clear the protection the other still needs.
  */
-const pendingImports = new Set<string>();
+const pendingImports = new Map<string, number>();
+
+/**
+ * Which import wrote each plugin's declaration, by identity rather than value.
+ *
+ * Two builds can declare the same version and capabilities; comparing the
+ * declaration's contents cannot tell them apart, and an older import that fails
+ * afterwards would then roll back a newer build's identical declaration. A
+ * `symbol` per import answers "is this still mine?" exactly.
+ */
+const declarationOwners = new Map<string, symbol>();
 
 /**
  * Remove a plugin's runtime and forget that it ever ran.
@@ -84,6 +98,7 @@ function dropRuntime(pluginId: string): void {
   // there is nothing left for a capability check to answer for, and a caller
   // that reloads later installs the declaration of whatever it evaluates.
   clearPluginSdkDeclaration(pluginId);
+  declarationOwners.delete(pluginId);
 }
 /**
  * The newest catalog snapshot, by plugin ID. Only the newest list request may
@@ -218,20 +233,23 @@ async function fetchCatalog(expectedEpoch?: number): Promise<PluginCatalog> {
       // adopting the incoming one early made a failed reload answer capability
       // checks as its replacement. `executePluginScript` installs the new
       // declaration when the new build is about to be evaluated.
-      replacePluginSdkDeclarations(
-        plugins
-          .filter(
-            (plugin) =>
-              !executedPluginIds.has(plugin.id) &&
-              !pendingImports.has(plugin.id),
-          )
-          .map((plugin) => ({
-            id: plugin.id,
-            sdkVersion: plugin.sdk_version,
-            sdkCapabilities: plugin.sdk_capabilities,
-          })),
-        { keep: [...executedPluginIds, ...pendingImports] },
+      const seeded = plugins.filter(
+        (plugin) =>
+          !executedPluginIds.has(plugin.id) && !pendingImports.has(plugin.id),
       );
+      replacePluginSdkDeclarations(
+        seeded.map((plugin) => ({
+          id: plugin.id,
+          sdkVersion: plugin.sdk_version,
+          sdkCapabilities: plugin.sdk_capabilities,
+        })),
+        { keep: [...executedPluginIds, ...pendingImports.keys()] },
+      );
+      // Whatever the list wrote belongs to no import. Only a plugin that is
+      // still evaluating keeps its owner, and the list did not touch it.
+      for (const id of [...declarationOwners.keys()]) {
+        if (!pendingImports.has(id)) declarationOwners.delete(id);
+      }
       latestRecords.clear();
       for (const plugin of plugins) {
         latestRecords.set(plugin.id, plugin);
@@ -376,6 +394,7 @@ async function executePluginScript(
   }
   // Install the declaration after the drop: `dropRuntime` withdraws it along
   // with the runtime, and the new build needs it before its script runs.
+  const declarationToken = Symbol(plugin.id);
   const written = plugin.sdk_version
     ? {
         version: plugin.sdk_version,
@@ -387,27 +406,20 @@ async function executePluginScript(
   } else {
     clearPluginSdkDeclaration(plugin.id);
   }
+  declarationOwners.set(plugin.id, declarationToken);
   /**
    * Whether the declaration in force is still the one this attempt wrote.
    *
-   * A reload can install its own declaration while this script is running. A
-   * rollback that ignored that would undo the newer build's declaration, which
-   * is how an older startup import used to overwrite a hot reload's version.
+   * Ownership is by identity, not by content: two builds can declare the same
+   * version and capabilities, and comparing values would let an older import
+   * that fails afterwards roll back a newer build's identical declaration.
    */
-  const stillOurs = (): boolean => {
-    const current = getPluginSdkDeclaration(plugin.id);
-    if (!written) return current === undefined;
-    if (!current) return false;
-    return (
-      current.version === written.version &&
-      [...current.capabilities].sort().join("\u0000") ===
-        [...written.capabilities].sort().join("\u0000")
-    );
-  };
+  const stillOurs = (): boolean =>
+    declarationOwners.get(plugin.id) === declarationToken;
   const blobUrl = URL.createObjectURL(
     new Blob([source], { type: "application/javascript" }),
   );
-  pendingImports.add(plugin.id);
+  pendingImports.set(plugin.id, (pendingImports.get(plugin.id) ?? 0) + 1);
   try {
     await import(/* @vite-ignore */ blobUrl);
     executedPluginIds.add(plugin.id);
@@ -430,7 +442,15 @@ async function executePluginScript(
     }
     throw error;
   } finally {
-    pendingImports.delete(plugin.id);
+    // Two imports of the same id can overlap. The id stays protected until the
+    // last of them finishes, or an earlier failure would expose a build that is
+    // still evaluating to a list refresh.
+    const remaining = (pendingImports.get(plugin.id) ?? 1) - 1;
+    if (remaining > 0) {
+      pendingImports.set(plugin.id, remaining);
+    } else {
+      pendingImports.delete(plugin.id);
+    }
     URL.revokeObjectURL(blobUrl);
   }
   return true;
@@ -722,6 +742,7 @@ export function resetPawAppLoaderForTests(): void {
   loadingPlugins.clear();
   executedPluginIds.clear();
   pendingImports.clear();
+  declarationOwners.clear();
   latestRecords.clear();
   stopChanges?.();
   stopChanges = undefined;
