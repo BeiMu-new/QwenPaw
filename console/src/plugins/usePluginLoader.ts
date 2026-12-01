@@ -52,6 +52,39 @@ const executedPluginIds = new Set<string>();
  */
 const latestRecords = new Map<string, FrontendPluginInfo>();
 
+/**
+ * The most recent list request still in flight, if any.
+ *
+ * A superseded load cannot finish from the response in hand, and it must not
+ * fetch again either: another request would supersede whatever some other
+ * reload is waiting on, which is how these reloads kept cancelling each other.
+ * It waits for this promise instead and then reads the settled records.
+ */
+let latestCatalogRequestInFlight: {
+  requestId: number;
+  promise: Promise<PluginCatalog>;
+} | null = null;
+
+/**
+ * Wait until no newer list request is outstanding.
+ *
+ * Only the newest request may write `latestRecords`, so a record read before
+ * it settles can belong to an older catalog. Bounded: a request that keeps
+ * being superseded stops waiting and lets the caller fail instead of looping.
+ */
+async function whenCatalogSettled(): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const pending = latestCatalogRequestInFlight;
+    if (!pending) return;
+    try {
+      await pending.promise;
+    } catch {
+      return;
+    }
+    if (latestCatalogRequestInFlight === pending) return;
+  }
+}
+
 function watchChanges(): void {
   if (stopChanges) return;
   const reconcile = () => {
@@ -103,33 +136,42 @@ export interface PluginCatalog {
 export async function fetchFrontendPlugins(): Promise<PluginCatalog> {
   const requestId = latestCatalogRequest + 1;
   latestCatalogRequest = requestId;
-  const response = await fetch(getApiUrl("/frontend_plugin"), {
-    headers: authHeaders(),
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to list frontend plugins (${response.status})`);
-  }
-  const plugins: FrontendPluginInfo[] = await response.json();
-  // Theme-role checks need each plugin's declared SDK surface, so keep the
-  // registry in step with the list we just fetched. Only the newest request
-  // may rewrite the registry: list responses can arrive out of order, and an
-  // older one used to clear the declaration a newer list had just installed,
-  // leaving the freshly loaded plugin reporting "declares no SDK".
-  const stale = requestId !== latestCatalogRequest;
-  if (!stale) {
-    replacePluginSdkDeclarations(
-      plugins.map((plugin) => ({
-        id: plugin.id,
-        sdkVersion: plugin.sdk_version,
-        sdkCapabilities: plugin.sdk_capabilities,
-      })),
-    );
-    latestRecords.clear();
-    for (const plugin of plugins) {
-      latestRecords.set(plugin.id, plugin);
+  const promise = (async (): Promise<PluginCatalog> => {
+    const response = await fetch(getApiUrl("/frontend_plugin"), {
+      headers: authHeaders(),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to list frontend plugins (${response.status})`);
     }
-  }
-  return { plugins, stale };
+    const plugins: FrontendPluginInfo[] = await response.json();
+    // Theme-role checks need each plugin's declared SDK surface, so keep the
+    // registry in step with the list we just fetched. Only the newest request
+    // may rewrite the registry: list responses can arrive out of order, and an
+    // older one used to clear the declaration a newer list had just installed,
+    // leaving the freshly loaded plugin reporting "declares no SDK".
+    const stale = requestId !== latestCatalogRequest;
+    if (!stale) {
+      replacePluginSdkDeclarations(
+        plugins.map((plugin) => ({
+          id: plugin.id,
+          sdkVersion: plugin.sdk_version,
+          sdkCapabilities: plugin.sdk_capabilities,
+        })),
+        // A plugin that is still running keeps its declaration even when this
+        // list happens to omit it: its runtime is alive, and dropping the entry
+        // makes its next overrideTokens call report "declares no SDK" — the
+        // plugin's own manifest was never in question.
+        { keep: [...executedPluginIds] },
+      );
+      latestRecords.clear();
+      for (const plugin of plugins) {
+        latestRecords.set(plugin.id, plugin);
+      }
+    }
+    return { plugins, stale };
+  })();
+  latestCatalogRequestInFlight = { requestId, promise };
+  return promise;
 }
 
 function canExecute(plugin: FrontendPluginInfo): boolean {
@@ -347,8 +389,16 @@ function loadFrontendPlugin(
     // against that plugin's newest definition, so a genuinely outdated record
     // is refused there. Failing the whole reload here is what made a reload of
     // one plugin cancel the reload of another.
-    if (catalog.stale) catalog = await fetchFrontendPlugins();
-    const plugin = catalog.plugins.find((item) => item.id === pluginId);
+    // Wait for whichever request superseded this one and read its records
+    // instead of issuing another list request: a new request here would
+    // supersede whatever some other reload is waiting on, which is exactly how
+    // concurrent reloads kept cancelling each other. `undefined` here means the
+    // newest catalog really does not list this plugin.
+    let plugin = catalog.plugins.find((item) => item.id === pluginId);
+    if (catalog.stale) {
+      await whenCatalogSettled();
+      plugin = latestRecords.get(pluginId);
+    }
     if (!plugin?.frontend_entry) {
       // "A is missing from this response" is not "A is missing from the
       // current catalog": a superseded response may predate an install. Only
@@ -382,13 +432,31 @@ function loadFrontendPlugin(
           throw new Error(`PawApp frontend plugin is unavailable: ${pluginId}`);
         return;
       }
-      const executed = await executePluginScript(plugin, {
+      let executed = await executePluginScript(plugin, {
         force: options.force,
       });
       if (!executed) {
-        throw new PluginLoadSuperseded(
-          `Plugin load was superseded before its script ran: ${pluginId}`,
-        );
+        // The record in hand is no longer this plugin's newest definition, so
+        // the script was refused before it ran. Take the newest record and try
+        // that one: reloading a plugin is supposed to end with it running, and
+        // refusing here left the caller with an older build in place. No new
+        // list request — that is what would cancel other reloads.
+        await whenCatalogSettled();
+        const settled = latestRecords.get(pluginId);
+        if (!settled) {
+          removePluginRuntime(pluginId);
+          if (options.expectedType === "app")
+            throw new Error(`PawApp frontend plugin not found: ${pluginId}`);
+          return;
+        }
+        executed = await executePluginScript(settled, {
+          force: options.force,
+        });
+        if (!executed) {
+          throw new PluginLoadSuperseded(
+            `Plugin load was superseded before its script ran: ${pluginId}`,
+          );
+        }
       }
       if (options.expectedType === "app" && !registered()) {
         throw new Error(`PawApp ${pluginId} did not register its app route`);
@@ -470,4 +538,5 @@ export function resetPawAppLoaderForTests(): void {
   stopChanges?.();
   stopChanges = undefined;
   latestCatalogRequest = 0;
+  latestCatalogRequestInFlight = null;
 }
