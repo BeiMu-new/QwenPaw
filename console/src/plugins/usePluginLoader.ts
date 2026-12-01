@@ -44,6 +44,21 @@ let latestCatalogRequest = 0;
  * a hot reload of one plugin says nothing about the rest of the list.
  */
 const executedPluginIds = new Set<string>();
+
+/**
+ * Remove a plugin's runtime and forget that it ever ran.
+ *
+ * `executedPluginIds` is the `keep` list for SDK declarations, so it has to mean
+ * "plugins that currently have a runtime". While it only ever grew, an id stayed
+ * behind after its plugin was removed, and a reinstall under the same id that no
+ * longer declares `themeTokens` inherited the old declaration — which let it
+ * pass the capability gate it should have failed. Every removal goes through
+ * here so the two stay in step.
+ */
+function dropRuntime(pluginId: string): void {
+  removePluginRuntime(pluginId);
+  executedPluginIds.delete(pluginId);
+}
 /**
  * The newest catalog snapshot, by plugin ID. Only the newest list request may
  * replace it, so an out-of-order response cannot roll it back. A load compares
@@ -68,21 +83,30 @@ let latestCatalogRequestInFlight: {
 /**
  * Wait until no newer list request is outstanding.
  *
- * Only the newest request may write `latestRecords`, so a record read before
- * it settles can belong to an older catalog. Bounded: a request that keeps
- * being superseded stops waiting and lets the caller fail instead of looping.
+ * Returns true only when a request that superseded us finished successfully, so
+ * `latestRecords` is a snapshot newer than the response in hand. A request that
+ * failed, or one that kept being superseded, returns false: `latestRecords` is
+ * then whatever last succeeded, which can be older than the caller's own record.
+ * Callers must keep their own record in that case rather than trading a known
+ * record for an older one.
  */
-async function whenCatalogSettled(): Promise<void> {
+async function whenCatalogSettled(): Promise<boolean> {
+  let sawNewerSuccess = false;
+  let pending = latestCatalogRequestInFlight;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const pending = latestCatalogRequestInFlight;
-    if (!pending) return;
+    if (!pending) return sawNewerSuccess;
     try {
       await pending.promise;
     } catch {
-      return;
+      // The request that superseded us failed. Its records never landed, so
+      // anything in `latestRecords` predates the caller's own record.
+      return false;
     }
-    if (latestCatalogRequestInFlight === pending) return;
+    sawNewerSuccess = true;
+    if (latestCatalogRequestInFlight === pending) return true;
+    pending = latestCatalogRequestInFlight;
   }
+  return sawNewerSuccess;
 }
 
 function watchChanges(): void {
@@ -94,7 +118,7 @@ function watchChanges(): void {
         const pending = new Set<string>();
         for (const row of harnessRegistry.getSnapshot()) {
           if (!row.plugin_id) continue;
-          if (row.status !== "available") removePluginRuntime(row.plugin_id);
+          if (row.status !== "available") dropRuntime(row.plugin_id);
           else if (!harnessRegistry.getSettings(row.id))
             pending.add(row.plugin_id);
         }
@@ -272,6 +296,13 @@ async function executePluginScript(
   // newest definition, not the newest request id — a list fetched for one
   // plugin says nothing about whether this one changed.
   if (!isCurrentDefinition(plugin)) {
+    console.log(
+      "[dbg] stale",
+      plugin.id,
+      JSON.stringify(plugin),
+      "| latest=",
+      JSON.stringify(latestRecords.get(plugin.id)),
+    );
     return false;
   }
   if (!canExecute(plugin))
@@ -287,7 +318,7 @@ async function executePluginScript(
   // Drop the running registrations only after the candidate entry is fetched
   // and confirmed current. Removing them earlier loses the plugin whenever the
   // newcomer turns out to be stale, which is what left /apps/<id> missing.
-  if (options.force) removePluginRuntime(plugin.id);
+  if (options.force) dropRuntime(plugin.id);
   const blobUrl = URL.createObjectURL(
     new Blob([source], { type: "application/javascript" }),
   );
@@ -382,33 +413,28 @@ function loadFrontendPlugin(
 
   const promise = (async () => {
     let catalog = await fetchFrontendPlugins();
-    // A stale answer means another list request started after this one, so
-    // ask again for the newest records rather than evaluating from a list an
-    // update has already replaced. If the retry is superseded as well the
-    // records are still usable: executePluginScript compares each record
-    // against that plugin's newest definition, so a genuinely outdated record
-    // is refused there. Failing the whole reload here is what made a reload of
-    // one plugin cancel the reload of another.
     // Wait for whichever request superseded this one and read its records
     // instead of issuing another list request: a new request here would
     // supersede whatever some other reload is waiting on, which is exactly how
-    // concurrent reloads kept cancelling each other. `undefined` here means the
-    // newest catalog really does not list this plugin.
+    // concurrent reloads kept cancelling each other.
     let plugin = catalog.plugins.find((item) => item.id === pluginId);
     if (catalog.stale) {
-      await whenCatalogSettled();
-      plugin = latestRecords.get(pluginId);
-    }
-    if (!plugin?.frontend_entry) {
-      // "A is missing from this response" is not "A is missing from the
-      // current catalog": a superseded response may predate an install. Only
-      // the newest accepted catalog may conclude that the plugin is gone.
-      if (latestRecords.has(pluginId)) {
+      if (await whenCatalogSettled()) {
+        plugin = latestRecords.get(pluginId);
+      } else if (!plugin) {
+        // The list that would say whether this plugin still exists never
+        // landed. "Missing from a stale answer" is not "uninstalled", so leave
+        // the runtime alone and let the caller retry.
         throw new PluginLoadSuperseded(
           `Plugin catalog was superseded before loading: ${pluginId}`,
         );
       }
-      removePluginRuntime(pluginId);
+    }
+    if (!plugin?.frontend_entry) {
+      // Neither the newest accepted catalog nor the record in hand can start
+      // this plugin: it is gone, disabled, or built without a frontend entry.
+      // A stale answer that merely omits a plugin is handled just above.
+      dropRuntime(pluginId);
       if (options.expectedType === "app") {
         throw new Error(`PawApp frontend plugin not found: ${pluginId}`);
       }
@@ -423,11 +449,18 @@ function loadFrontendPlugin(
         // Same rule for "disabled" as for "missing": a superseded record must
         // not tear down a plugin the newest catalog still lists as runnable.
         if (!isCurrentDefinition(plugin)) {
+          console.log(
+            "[dbg] stale",
+            plugin.id,
+            JSON.stringify(plugin),
+            "| latest=",
+            JSON.stringify(latestRecords.get(plugin.id)),
+          );
           throw new PluginLoadSuperseded(
             `Plugin catalog was superseded before loading: ${pluginId}`,
           );
         }
-        removePluginRuntime(pluginId);
+        dropRuntime(pluginId);
         if (options.expectedType === "app")
           throw new Error(`PawApp frontend plugin is unavailable: ${pluginId}`);
         return;
@@ -437,14 +470,19 @@ function loadFrontendPlugin(
       });
       if (!executed) {
         // The record in hand is no longer this plugin's newest definition, so
-        // the script was refused before it ran. Take the newest record and try
-        // that one: reloading a plugin is supposed to end with it running, and
-        // refusing here left the caller with an older build in place. No new
-        // list request — that is what would cancel other reloads.
-        await whenCatalogSettled();
+        // the script was refused before it ran. Another list moved this plugin
+        // while the entry was being fetched, so run what that list says rather
+        // than leave the older build live. If the newer list never landed, the
+        // record in hand is still the newest one that arrived, and running it
+        // again would only be refused again.
+        if (!(await whenCatalogSettled())) {
+          throw new PluginLoadSuperseded(
+            `Plugin load was superseded before its script ran: ${pluginId}`,
+          );
+        }
         const settled = latestRecords.get(pluginId);
         if (!settled) {
-          removePluginRuntime(pluginId);
+          dropRuntime(pluginId);
           if (options.expectedType === "app")
             throw new Error(`PawApp frontend plugin not found: ${pluginId}`);
           return;
@@ -463,9 +501,15 @@ function loadFrontendPlugin(
       }
     } catch (error) {
       // A superseded attempt never replaced the running plugin, so its runtime
-      // must stay in place; only real failures tear it down.
-      if (!(error instanceof PluginLoadSuperseded)) {
-        removePluginRuntime(pluginId);
+      // must stay in place. Neither should a failed attempt tear down a plugin
+      // that is already running: a 500 on the new entry says nothing about the
+      // build that is live right now, and removing it turned a flaky network
+      // into a missing plugin.
+      if (
+        !(error instanceof PluginLoadSuperseded) &&
+        !executedPluginIds.has(pluginId)
+      ) {
+        dropRuntime(pluginId);
       }
       throw error;
     }

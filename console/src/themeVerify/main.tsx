@@ -76,7 +76,10 @@ function readComputed(selector: string): Record<string, string> {
 async function installProbeCatalog(): Promise<void> {
   const original = window.fetch;
   window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).includes("/frontend_plugin")) {
+    // Match only the list endpoint. `/frontend_plugin/<id>/files/...` also
+    // contains the substring, and answering an entry fetch with JSON would make
+    // this probe lie about any future path that loads plugins.
+    if (String(input).endsWith("/frontend_plugin")) {
       return Promise.resolve(
         new Response(
           JSON.stringify(
