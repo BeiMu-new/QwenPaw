@@ -69,9 +69,13 @@ function serveRealSources(): {
 
   return {
     register: (version: string) => {
-      const base = `globalThis.__ran.push(${JSON.stringify(
-        version,
-      )});export default ${JSON.stringify(version)};`;
+      // `index` is B's entry; only A registers the route under test.
+      const base =
+        version === "index"
+          ? `globalThis.__ran.push("index");export default "index";`
+          : `globalThis.__registerRoute("A");globalThis.__ran.push(${JSON.stringify(
+              version,
+            )});export default ${JSON.stringify(version)};`;
       let padded = base;
       while (bySize.has(new Blob([padded]).size)) padded += " ";
       bySize.set(new Blob([padded]).size, padded);
@@ -99,12 +103,24 @@ describe("frontend plugin loader superseded reloads", () => {
       () => `data:text/javascript,${encodeURIComponent("export default true")}`,
     );
     URL.revokeObjectURL = vi.fn();
+    const runtime = globalThis as typeof globalThis & {
+      __registerRoute?: (source: string) => void;
+    };
+    runtime.__registerRoute = (source: string) => {
+      routeRegistry.add(source, {
+        id: `${source}.page`,
+        path: `/apps/${source}`,
+        component: () => null,
+      });
+    };
   });
 
   afterEach(async () => {
     await __flushLoads();
     URL.createObjectURL = originalCreateObjectUrl;
     URL.revokeObjectURL = originalRevokeObjectUrl;
+    delete (globalThis as typeof globalThis & { __registerRoute?: unknown })
+      .__registerRoute;
   });
 
   it("loads the newest record when a superseded catalog omits the plugin", async () => {
@@ -167,6 +183,11 @@ describe("frontend plugin loader superseded reloads", () => {
       "1.0.0",
       "2.0.0",
     ]);
+    // A list that omits A is not evidence that A is gone: the page the caller
+    // navigates to has to survive the reload.
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
     sources.restore();
   });
 });

@@ -81,7 +81,10 @@ function serveRealSources(): {
 
   return {
     register: (version: string) => {
-      const base = `globalThis.__ran.push(${JSON.stringify(
+      // The build registers the route it is supposed to serve. Without this
+      // the test could only show which version ran, not that the page the
+      // caller needs is still there afterwards.
+      const base = `globalThis.__registerRoute("A");globalThis.__ran.push(${JSON.stringify(
         version,
       )});export default ${JSON.stringify(version)};`;
       let padded = base;
@@ -111,12 +114,24 @@ describe("frontend plugin loader superseded reloads", () => {
       () => `data:text/javascript,${encodeURIComponent("export default true")}`,
     );
     URL.revokeObjectURL = vi.fn();
+    const runtime = globalThis as typeof globalThis & {
+      __registerRoute?: (source: string) => void;
+    };
+    runtime.__registerRoute = (source: string) => {
+      routeRegistry.add(source, {
+        id: `${source}.page`,
+        path: `/apps/${source}`,
+        component: () => null,
+      });
+    };
   });
 
   afterEach(async () => {
     await __flushLoads();
     URL.createObjectURL = originalCreateObjectUrl;
     URL.revokeObjectURL = originalRevokeObjectUrl;
+    delete (globalThis as typeof globalThis & { __registerRoute?: unknown })
+      .__registerRoute;
   });
 
   it("reloads the newer build when a superseded catalog lists an older one", async () => {
@@ -166,6 +181,11 @@ describe("frontend plugin loader superseded reloads", () => {
     // Each build ran once: the stale 1.0.0 record was refused before its body
     // could run a second time, and 2.0.0 ran instead.
     expect(sources.ran).toEqual(["1.0.0", "2.0.0"]);
+    // The page the caller navigates to is still there, served by the build
+    // that actually ran.
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
     sources.restore();
   });
 });
