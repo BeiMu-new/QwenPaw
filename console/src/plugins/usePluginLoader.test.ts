@@ -5,6 +5,7 @@ import { routeRegistry } from "./registry/store";
 import { harnessRegistry } from "./harnesses";
 import { loadHostUiDependencies } from "./hostUiDependencies";
 import {
+  __flushLoads,
   fetchFrontendPlugins,
   loadAllPlugins,
   loadPawApp,
@@ -56,7 +57,7 @@ describe("frontend plugin loader", () => {
     // Let any load the previous case left in flight finish against its own
     // mocks. A leftover list request would otherwise land mid-case and rewrite
     // `latestRecords`, making the plugin under test look superseded.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await __flushLoads();
     resetPawAppLoaderForTests();
     routeRegistry.__resetForTests();
     harnessRegistry.syncCatalog([]);
@@ -864,7 +865,6 @@ describe("frontend plugin loader", () => {
       )}`;
     });
 
-    let catalogCalls = 0;
     const fetchMock = vi.spyOn(globalThis, "fetch");
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
@@ -874,7 +874,6 @@ describe("frontend plugin loader", () => {
         return new Response("export default true", { status: 200 });
       }
       if (url.includes("/frontend_plugin")) {
-        catalogCalls += 1;
         return jsonResponse([
           plugin("A", "app"),
           plugin("B", "app"),

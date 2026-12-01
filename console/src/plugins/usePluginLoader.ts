@@ -36,6 +36,14 @@ const loadingPlugins = new Map<string, Promise<void>>();
 let stopChanges: (() => void) | undefined;
 /** Monotonic id of the most recently started plugin-list request. */
 let latestCatalogRequest = 0;
+
+/**
+ * Bumped by `resetPawAppLoaderForTests`. A request or load started before a
+ * reset may still resolve afterwards; without this it would write to state that
+ * belongs to a different test, which showed up as a fresh case's own catalog
+ * being treated as superseded.
+ */
+let loaderEpoch = 0;
 /**
  * Plugin ids whose entry script has been evaluated in this session.
  *
@@ -83,12 +91,12 @@ let latestCatalogRequestInFlight: {
 /**
  * Wait until no newer list request is outstanding.
  *
- * Returns true only when a request that superseded us finished successfully, so
- * `latestRecords` is a snapshot newer than the response in hand. A request that
- * failed, or one that kept being superseded, returns false: `latestRecords` is
- * then whatever last succeeded, which can be older than the caller's own record.
- * Callers must keep their own record in that case rather than trading a known
- * record for an older one.
+ * Returns true when an in-flight request finished successfully, so
+ * `latestRecords` holds a snapshot at least as new as the one that superseded
+ * us. Returns false when a request failed or the chain kept being superseded:
+ * `latestRecords` is then whatever last succeeded, which can be older than the
+ * caller's own record. Callers must keep their own record in that case rather
+ * than trading a known record for an older one.
  */
 async function whenCatalogSettled(): Promise<boolean> {
   let sawNewerSuccess = false;
@@ -157,7 +165,16 @@ export interface PluginCatalog {
 }
 
 /** @internal exported so the out-of-order catalog test can drive two lists. */
-export async function fetchFrontendPlugins(): Promise<PluginCatalog> {
+export async function fetchFrontendPlugins(
+  expectedEpoch?: number,
+): Promise<PluginCatalog> {
+  const epoch = loaderEpoch;
+  // A caller from a previous generation must not advance the request counter:
+  // it would supersede the current caller's own list and make that list look
+  // stale. Only a reset produces this, and only a test performs one.
+  if (expectedEpoch !== undefined && expectedEpoch !== epoch) {
+    return { plugins: [], stale: true };
+  }
   const requestId = latestCatalogRequest + 1;
   latestCatalogRequest = requestId;
   const promise = (async (): Promise<PluginCatalog> => {
@@ -173,7 +190,7 @@ export async function fetchFrontendPlugins(): Promise<PluginCatalog> {
     // may rewrite the registry: list responses can arrive out of order, and an
     // older one used to clear the declaration a newer list had just installed,
     // leaving the freshly loaded plugin reporting "declares no SDK".
-    const stale = requestId !== latestCatalogRequest;
+    const stale = epoch !== loaderEpoch || requestId !== latestCatalogRequest;
     if (!stale) {
       replacePluginSdkDeclarations(
         plugins.map((plugin) => ({
@@ -296,13 +313,6 @@ async function executePluginScript(
   // newest definition, not the newest request id — a list fetched for one
   // plugin says nothing about whether this one changed.
   if (!isCurrentDefinition(plugin)) {
-    console.log(
-      "[dbg] stale",
-      plugin.id,
-      JSON.stringify(plugin),
-      "| latest=",
-      JSON.stringify(latestRecords.get(plugin.id)),
-    );
     return false;
   }
   if (!canExecute(plugin))
@@ -315,16 +325,31 @@ async function executePluginScript(
       capabilities: plugin.sdk_capabilities ?? [],
     });
   }
-  // Drop the running registrations only after the candidate entry is fetched
-  // and confirmed current. Removing them earlier loses the plugin whenever the
-  // newcomer turns out to be stale, which is what left /apps/<id> missing.
-  if (options.force) dropRuntime(plugin.id);
+  // `route.add` refuses a duplicate id, so a forced reload has to clear the old
+  // registrations before the new entry can register. They are snapshotted first
+  // and put back if the import fails: a broken bundle — a syntax error, a
+  // missing export, a CSP rejection — must not cost the user the build that is
+  // running right now.
+  const previousRoutes = options.force
+    ? routeRegistry
+        .snapshot()
+        .filter((route) => route.source === plugin.id)
+        .map((route) => ({
+          id: route.id,
+          path: route.path,
+          component: route.Component,
+        }))
+    : [];
+  if (options.force) removePluginRuntime(plugin.id);
   const blobUrl = URL.createObjectURL(
     new Blob([source], { type: "application/javascript" }),
   );
   try {
     await import(/* @vite-ignore */ blobUrl);
     executedPluginIds.add(plugin.id);
+  } catch (error) {
+    for (const route of previousRoutes) routeRegistry.add(plugin.id, route);
+    throw error;
   } finally {
     URL.revokeObjectURL(blobUrl);
   }
@@ -336,8 +361,9 @@ export async function loadAllPlugins(): Promise<PluginLoadSummary> {
   watchChanges();
   let plugins: FrontendPluginInfo[];
   let superseded = false;
+  const epoch = loaderEpoch;
   try {
-    const catalog = await fetchFrontendPlugins();
+    const catalog = await fetchFrontendPlugins(epoch);
     // A newer list request superseded this one — a hot reload may have already
     // installed some of these ids from that list. Re-running them would hand
     // `executePluginScript` an older SDK declaration for the same id and
@@ -411,8 +437,12 @@ function loadFrontendPlugin(
     return Promise.resolve();
   }
 
+  // Read the generation now, synchronously: this promise may not start until
+  // after a reset, and reading it inside would pick up the new generation and
+  // let a stale caller advance the request counter.
+  const epoch = loaderEpoch;
   const promise = (async () => {
-    let catalog = await fetchFrontendPlugins();
+    const catalog = await fetchFrontendPlugins(epoch);
     // Wait for whichever request superseded this one and read its records
     // instead of issuing another list request: a new request here would
     // supersede whatever some other reload is waiting on, which is exactly how
@@ -443,19 +473,17 @@ function loadFrontendPlugin(
     if (options.expectedType && plugin.plugin_type !== options.expectedType) {
       throw new Error(`PawApp frontend plugin not found: ${pluginId}`);
     }
+    // Whether this plugin was live before the attempt. `executePluginScript`
+    // drops the runtime and its id before importing, so asking after a failed
+    // import would always answer "not running" — and the running build would be
+    // torn down exactly when it should have been left alone.
+    const wasRunning = executedPluginIds.has(pluginId);
     try {
       await refreshHarnessCatalog().catch(() => {});
       if (!canExecute(plugin)) {
         // Same rule for "disabled" as for "missing": a superseded record must
         // not tear down a plugin the newest catalog still lists as runnable.
         if (!isCurrentDefinition(plugin)) {
-          console.log(
-            "[dbg] stale",
-            plugin.id,
-            JSON.stringify(plugin),
-            "| latest=",
-            JSON.stringify(latestRecords.get(plugin.id)),
-          );
           throw new PluginLoadSuperseded(
             `Plugin catalog was superseded before loading: ${pluginId}`,
           );
@@ -502,13 +530,10 @@ function loadFrontendPlugin(
     } catch (error) {
       // A superseded attempt never replaced the running plugin, so its runtime
       // must stay in place. Neither should a failed attempt tear down a plugin
-      // that is already running: a 500 on the new entry says nothing about the
-      // build that is live right now, and removing it turned a flaky network
-      // into a missing plugin.
-      if (
-        !(error instanceof PluginLoadSuperseded) &&
-        !executedPluginIds.has(pluginId)
-      ) {
+      // that was already running: a broken new entry says nothing about the
+      // build that is live right now, and removing it turned a flaky network or
+      // one bad bundle into a missing plugin.
+      if (!(error instanceof PluginLoadSuperseded) && !wasRunning) {
         dropRuntime(pluginId);
       }
       throw error;
@@ -574,8 +599,30 @@ export function reloadFrontendPlugin(pluginId: string): Promise<boolean> {
   return loadFrontendPlugin(pluginId, { force: true }).then(() => true);
 }
 
+/**
+ * Wait for every load and list request still in flight.
+ *
+ * Tests use this instead of sleeping between cases. Both matter: a load left
+ * running writes `latestRecords`, and a list request left running would
+ * supersede the next case's own request and make its records look stale. A
+ * fixed sleep both slows the suite down and stops being enough on a slower
+ * machine.
+ */
+export async function __flushLoads(): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const pending: Promise<unknown>[] = [...loadingPlugins.values()];
+    if (latestCatalogRequestInFlight) {
+      pending.push(latestCatalogRequestInFlight.promise);
+    }
+    if (!pending.length) return;
+    await Promise.allSettled(pending);
+    if (!loadingPlugins.size && !latestCatalogRequestInFlight) return;
+  }
+}
+
 /** Reset pending loads between unit tests. */
 export function resetPawAppLoaderForTests(): void {
+  loaderEpoch += 1;
   loadingPlugins.clear();
   executedPluginIds.clear();
   latestRecords.clear();
