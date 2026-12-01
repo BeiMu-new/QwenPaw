@@ -165,7 +165,6 @@ export interface PluginCatalog {
   stale: boolean;
 }
 
-/** @internal exported so the out-of-order catalog test can drive two lists. */
 /**
  * Fetch the plugin list, refusing to act for a caller from a previous
  * generation. Internal: `expectedEpoch` exists so a load started before a test
@@ -350,11 +349,14 @@ async function executePluginScript(
     await import(/* @vite-ignore */ blobUrl);
     executedPluginIds.add(plugin.id);
   } catch (error) {
-    // Nothing ran, so nothing should still advertise this plugin's SDK. The
-    // declaration was installed above for the record about to be evaluated;
-    // keeping it after a failed import would answer capability checks for a
-    // plugin that is not installed.
-    clearPluginSdkDeclaration(plugin.id);
+    // A failed import leaves nothing that could advertise this plugin's SDK —
+    // but the declaration is only ours to take back when this attempt dropped
+    // the runtime first, which only a forced reload does. A non-forced attempt
+    // (an `ensureFrontendPlugin` re-run of a plugin that is already installed)
+    // keeps the running build; withdrawing its declaration would make the next
+    // `overrideTokens` call report "declares no SDK" for a plugin that is very
+    // much still there.
+    if (options.force) clearPluginSdkDeclaration(plugin.id);
     throw error;
   } finally {
     URL.revokeObjectURL(blobUrl);

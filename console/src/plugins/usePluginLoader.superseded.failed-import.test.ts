@@ -6,6 +6,7 @@ import { harnessRegistry } from "./harnesses";
 import { loadHostUiDependencies } from "./hostUiDependencies";
 import {
   __flushLoads,
+  ensureFrontendPlugin,
   loadAllPlugins,
   reloadFrontendPlugin,
   resetPawAppLoaderForTests,
@@ -173,6 +174,50 @@ describe("frontend plugin loader superseded reloads", () => {
     await expect(reloadFrontendPlugin("A")).rejects.toThrow(/500/);
 
     // The attempt never reached the import, so the live build is untouched.
+    expect(routeRegistry.snapshot().map((row) => row.source)).toEqual(["A"]);
+    expect(getPluginSdkDeclaration("A")?.version).toBe("1.2.0");
+  });
+
+  it("keeps the declaration when a non-forced attempt fails on import", async () => {
+    // `ensureFrontendPlugin` re-runs a plugin that may already be installed,
+    // and it does not drop the runtime first. A failed import there leaves the
+    // running build in place, so its declaration has to stay too: the
+    // declaration is only withdrawn when this attempt removed the runtime, and
+    // a non-forced attempt never does.
+    let entryFetches = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) {
+        entryFetches += 1;
+        return new Response(
+          entryFetches === 1
+            ? 'globalThis.__registerRoute("A");'
+            : 'throw new Error("boom");',
+          { status: 200 },
+        );
+      }
+      if (url.includes("/frontend_plugin")) return jsonResponse(RECORD);
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    URL.createObjectURL = vi.fn(() => {
+      const body =
+        entryFetches === 1
+          ? 'globalThis.__registerRoute("A");'
+          : 'throw new Error("boom");';
+      blobSeq += 1;
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
+    expect(getPluginSdkDeclaration("A")?.version).toBe("1.2.0");
+
+    await expect(ensureFrontendPlugin("A")).rejects.toThrow(/boom/);
+
+    // Nothing was torn down, so nothing should be withdrawn either.
     expect(routeRegistry.snapshot().map((row) => row.source)).toEqual(["A"]);
     expect(getPluginSdkDeclaration("A")?.version).toBe("1.2.0");
   });
