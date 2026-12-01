@@ -22,7 +22,9 @@ from .io_helpers import (
     create_server_job,
     finish,
     pid_is_alive,
+    process_started_at,
     run_io,
+    server_owns_port,
     stop_server,
     stop_server_by_pid,
     process_options,
@@ -61,6 +63,10 @@ class LlamaCppBackend(BinaryDownloads):
     """
 
     _MIN_MACOS_VERSION = (13, 3)
+    # How far the recorded start time may differ from the process creation time
+    # before the pid is treated as a different process. The record is written
+    # after the server reports ready, and loading a model can take minutes.
+    _PID_START_TOLERANCE_SECONDS = 300.0
 
     def __init__(self, *, data_dir: Path):
         self.os_name = self._resolve_os_name()
@@ -123,14 +129,28 @@ class LlamaCppBackend(BinaryDownloads):
         return self._progress.snapshot()
 
     def get_server_status(self) -> dict[str, Any]:
-        """Return the current llama.cpp server status snapshot."""
+        """Return the current llama.cpp server status snapshot.
+
+        An adopted server has no ``Popen``: it was started by an earlier run
+        and is held only by its pid. Reporting ``running=False`` there made the
+        status endpoint contradict the model name and port it returned, so both
+        kinds of ownership are answered here.
+        """
         process = self._server_process
-        running = bool(process is not None and process.poll() is None)
+        if process is not None:
+            running = process.poll() is None
+            pid = process.pid if running else None
+        elif self._adopted_pid is not None:
+            running = pid_is_alive(self._adopted_pid)
+            pid = self._adopted_pid if running else None
+        else:
+            running = False
+            pid = None
         return {
             "running": running,
             "port": self._server_port,
             "model_name": self._server_model_name,
-            "pid": process.pid if running and process is not None else None,
+            "pid": pid,
         }
 
     def is_server_transitioning(self) -> bool:
@@ -289,10 +309,23 @@ class LlamaCppBackend(BinaryDownloads):
         if adopted is not None:
             return adopted
 
-        process = self._server_process
-        if process is not None and process.poll() is None:
+        # Stop whatever this backend is actually serving, whether it was
+        # started in this process (`_server_process`) or adopted from an earlier
+        # one (`_adopted_pid`). Only checking `_server_process` left an adopted
+        # model running under the new one: the record was overwritten and the
+        # old server kept its memory, which is the duplicate this adoption is
+        # meant to end.
+        running_pid = None
+        if (
+            self._server_process is not None
+            and self._server_process.poll() is None
+        ):
+            running_pid = self._server_process.pid
+        elif self._adopted_pid is not None and pid_is_alive(self._adopted_pid):
+            running_pid = self._adopted_pid
+        if running_pid is not None:
             if before_restart is not None:
-                before_restart(process.pid)
+                before_restart(running_pid)
             await self.shutdown_server()
 
         self._server_transitioning = True
@@ -856,10 +889,12 @@ class LlamaCppBackend(BinaryDownloads):
     ) -> bool:
         """Say whether the recorded server is this same model, still serving.
 
-        Three independent facts have to line up. A pid alone proves nothing —
-        the number can be reused by an unrelated process. A listening port alone
-        proves nothing either. Asking the server which model it serves is the
-        only check a coincidence cannot satisfy.
+        Six independent facts have to line up. A pid alone proves nothing —
+        the number is reused once its previous holder exits. A listening port
+        alone proves nothing either: any copy of the same model answers there.
+        So the record is believed only when the pid is alive, its creation time
+        matches the recorded start, the port is owned by that same pid, the
+        health check passes, and the server reports the expected model id.
         """
         if record.get("model_name") != model_name:
             return False
@@ -867,6 +902,33 @@ class LlamaCppBackend(BinaryDownloads):
         port = record["port"]
         if self._is_port_available(port):
             return False  # nothing is listening there any more
+
+        # A reused pid would adopt, job-bind and later kill a process that has
+        # nothing to do with the server this record describes.
+        pid = record.get("pid")
+        if not isinstance(pid, int) or pid <= 0:
+            return False
+        if not pid_is_alive(pid):
+            return False
+        recorded_at = record.get("started_at")
+        created_at = await run_io(process_started_at, pid)
+        if recorded_at and created_at is not None:
+            try:
+                recorded_epoch = datetime.fromisoformat(
+                    recorded_at
+                ).timestamp()
+            except ValueError:
+                return False
+            if (
+                abs(created_at - recorded_epoch)
+                > self._PID_START_TOLERANCE_SECONDS
+            ):
+                return False
+        # The port must belong to the recorded process, not merely to *some*
+        # server that happens to answer with the same model name.
+        owned = await run_io(server_owns_port, port, pid)
+        if owned is False:
+            return False
 
         try:
             async with httpx.AsyncClient(

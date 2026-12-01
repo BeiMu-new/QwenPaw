@@ -387,6 +387,53 @@ def pid_is_alive(pid):
     return True
 
 
+def process_started_at(pid):
+    """Return when *pid* was created, in epoch seconds, or ``None``.
+
+    A pid alone does not identify a process: Windows and Linux both reuse the
+    number once the previous holder exits. Comparing this value against the
+    time recorded when the server started is what tells "our server" from "an
+    unrelated process that inherited its pid".
+    """
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        return psutil.Process(pid).create_time()
+    except (psutil.Error, OSError):
+        return None
+
+
+def server_owns_port(port, pid):
+    """Say whether *pid* is the process listening on *port*.
+
+    ``True`` — the listening socket belongs to *pid*.
+    ``False`` — something else holds the port; the record describes a server
+    that is no longer the one answering there.
+    ``None`` — the answer cannot be established here (psutil absent, or the OS
+    refuses to enumerate sockets). Callers must not read that as a denial:
+    an unverifiable ownership is not the same as a proven mismatch.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        listeners = [
+            connection.pid
+            for connection in psutil.net_connections(kind="tcp")
+            if connection.status == psutil.CONN_LISTEN
+            and connection.laddr
+            and connection.laddr.port == port
+        ]
+    except (psutil.Error, OSError):
+        return None
+    if not listeners:
+        return False
+    return pid in listeners
+
+
 def stop_server_by_pid(
     pid,
     graceful_timeout=SERVER_GRACE_SECONDS,
