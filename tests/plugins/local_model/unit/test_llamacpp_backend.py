@@ -2211,6 +2211,7 @@ async def test_adopted_server_is_stopped_by_pid(monkeypatch, tmp_path) -> None:
     """There is no Popen for an adopted server, so shutdown goes by pid."""
     backend = _build_downloader(monkeypatch)
     backend._adopted_pid = 4321
+    backend._adopted_started_at = _RECORD_STARTED_AT_EPOCH
     backend._server_port = 51000
     stopped = []
 
@@ -2218,6 +2219,7 @@ async def test_adopted_server_is_stopped_by_pid(monkeypatch, tmp_path) -> None:
         stopped.append(pid)
 
     monkeypatch.setattr(downloader_module, "stop_server_by_pid", stop)
+    _trust_record(monkeypatch)
 
     await backend.shutdown_server()
 
@@ -2359,6 +2361,123 @@ async def test_a_port_owned_by_another_process_is_not_adopted(
     with pytest.raises(RuntimeError):
         await backend.setup_server(model, "A")
 
+    assert backend._adopted_pid is None
+
+
+async def test_an_unreadable_creation_time_is_not_trusted(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """No creation time means the pid cannot be told from a reused one."""
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    monkeypatch.setattr(
+        downloader_module,
+        "process_started_at",
+        lambda *_args, **_kwargs: None,
+    )
+
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
+    )
+
+    async def create(**_kwargs):
+        raise RuntimeError("start the right server instead")
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+
+    with pytest.raises(RuntimeError):
+        await backend.setup_server(model, "A")
+
+    assert backend._adopted_pid is None
+
+
+async def test_an_unverifiable_port_owner_is_not_trusted(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Not knowing who listens on the port is not evidence that it is ours."""
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+
+    def unverifiable(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        downloader_module,
+        "server_owns_port",
+        unverifiable,
+    )
+
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
+    )
+
+    async def create(**_kwargs):
+        raise RuntimeError("start the right server instead")
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+
+    with pytest.raises(RuntimeError):
+        await backend.setup_server(model, "A")
+
+    assert backend._adopted_pid is None
+
+
+async def test_shutdown_leaves_a_recycled_pid_alone(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A pid that now belongs to another process must not be signalled."""
+    backend = _build_downloader(monkeypatch)
+    backend._adopted_pid = 4321
+    backend._adopted_started_at = _RECORD_STARTED_AT_EPOCH
+    backend._server_port = 51000
+    stopped: list[int] = []
+
+    monkeypatch.setattr(
+        downloader_module,
+        "stop_server_by_pid",
+        lambda pid, **_kwargs: stopped.append(pid),
+    )
+    _trust_record(
+        monkeypatch,
+        created_at=_RECORD_STARTED_AT_EPOCH + 86400.0,
+    )
+
+    await backend.shutdown_server()
+
+    assert stopped == [], "a recycled pid must not be terminated"
     assert backend._adopted_pid is None
 
 

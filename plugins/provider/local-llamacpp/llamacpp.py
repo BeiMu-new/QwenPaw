@@ -67,6 +67,9 @@ class LlamaCppBackend(BinaryDownloads):
     # before the pid is treated as a different process. The record is written
     # after the server reports ready, and loading a model can take minutes.
     _PID_START_TOLERANCE_SECONDS = 300.0
+    # Two reads of the same process's creation time agree exactly; this only
+    # absorbs rounding when comparing against a recorded value.
+    _PID_START_IDENTITY_SECONDS = 1.0
 
     def __init__(self, *, data_dir: Path):
         self.os_name = self._resolve_os_name()
@@ -84,6 +87,10 @@ class LlamaCppBackend(BinaryDownloads):
         # Set when this backend is serving a process it did not spawn, so the
         # shutdown path knows there is no Popen to signal.
         self._adopted_pid: int | None = None
+        # When the adopted process started. A pid alone stops identifying a
+        # process once its first holder exits, so the shutdown path compares
+        # this value before signalling anything.
+        self._adopted_started_at: float | None = None
         self._server_transitioning = False
         self._progress = DownloadProgressTracker()
         self._download_controller = ProcessDownloadController(
@@ -321,7 +328,9 @@ class LlamaCppBackend(BinaryDownloads):
             and self._server_process.poll() is None
         ):
             running_pid = self._server_process.pid
-        elif self._adopted_pid is not None and pid_is_alive(self._adopted_pid):
+        elif self._adopted_pid is not None and self._adopted_pid_is_still_ours(
+            self._adopted_pid,
+        ):
             running_pid = self._adopted_pid
         if running_pid is not None:
             if before_restart is not None:
@@ -357,6 +366,10 @@ class LlamaCppBackend(BinaryDownloads):
                 port=port,
                 model_name=model_name,
                 model_path=resolved_model_path,
+                process_created_at=await run_io(
+                    process_started_at,
+                    process.pid,
+                ),
             )
         except BaseException:
             await self.shutdown_server()
@@ -553,8 +566,40 @@ class LlamaCppBackend(BinaryDownloads):
             if process and process.poll() is None:
                 await run_io(stop_server, process)
             elif process is None and self._adopted_pid is not None:
-                await run_io(stop_server_by_pid, self._adopted_pid)
+                await self._stop_adopted_server()
             await self._cancel_server_log_task()
+
+    async def _stop_adopted_server(self) -> None:
+        """Stop the adopted server, but only while the pid is still its own.
+
+        Adoption is by pid, and a pid outlives its process: once the server
+        exits, the number can belong to anything. Comparing the creation time
+        recorded at adoption with the one read now is what keeps this call
+        from signalling an unrelated process.
+        """
+        pid = self._adopted_pid
+        if pid is None:
+            return
+        if not await run_io(self._adopted_pid_is_still_ours, pid):
+            logger.warning(
+                "Not stopping pid %s: it is no longer the adopted "
+                "llama.cpp server",
+                pid,
+            )
+            return
+        await run_io(stop_server_by_pid, pid)
+
+    def _adopted_pid_is_still_ours(self, pid: int) -> bool:
+        """Say whether *pid* is still the process this backend adopted."""
+        started_at = self._adopted_started_at
+        if started_at is None:
+            return False
+        if not pid_is_alive(pid):
+            return False
+        current = process_started_at(pid)
+        if current is None:
+            return False
+        return abs(current - started_at) <= self._PID_START_IDENTITY_SECONDS
 
     def shutdown_server_sync(self) -> None:
         """Best-effort synchronous cleanup for shutdown and atexit paths."""
@@ -568,11 +613,18 @@ class LlamaCppBackend(BinaryDownloads):
                     kill_timeout=1.0,
                 )
             elif process is None and self._adopted_pid is not None:
-                stop_server_by_pid(
-                    self._adopted_pid,
-                    graceful_timeout=SERVER_GRACE_SECONDS,
-                    kill_timeout=1.0,
-                )
+                if self._adopted_pid_is_still_ours(self._adopted_pid):
+                    stop_server_by_pid(
+                        self._adopted_pid,
+                        graceful_timeout=SERVER_GRACE_SECONDS,
+                        kill_timeout=1.0,
+                    )
+                else:
+                    logger.warning(
+                        "Not stopping pid %s at exit: it is no longer the "
+                        "adopted llama.cpp server",
+                        self._adopted_pid,
+                    )
             self._cancel_server_log_task_nowait()
 
     # -----------------------------
@@ -818,8 +870,13 @@ class LlamaCppBackend(BinaryDownloads):
         port: int,
         model_name: str,
         model_path: Path,
+        process_created_at: float | None = None,
     ) -> None:
         """Record the running server so a later start can adopt it.
+
+        ``process_created_at`` is the process's own creation time, not the time
+        this file is written. Only the former still identifies the process once
+        the pid has been reused.
 
         Written through a temporary file and renamed into place so a crash
         mid-write leaves the previous record rather than a truncated one.
@@ -831,6 +888,7 @@ class LlamaCppBackend(BinaryDownloads):
             "model_name": model_name,
             "model_path": str(model_path),
             "started_at": datetime.now(timezone.utc).isoformat(),
+            "process_created_at": process_created_at,
         }
         temporary = self.server_record_path.with_suffix(".json.tmp")
         temporary.write_text(
@@ -882,53 +940,76 @@ class LlamaCppBackend(BinaryDownloads):
             return f"{head}. Last lines of {self.server_log_path}:\n{tail}"
         return f"{head}. {self.server_log_path} is empty or unreadable."
 
-    async def _probe_recorded_server(
+    async def _verified_record_creation_time(
         self,
         record: dict[str, Any],
         model_name: str,
-    ) -> bool:
-        """Say whether the recorded server is this same model, still serving.
+    ) -> float | None:
+        """Return the recorded process's creation time when it is provably ours.
 
         Six independent facts have to line up. A pid alone proves nothing —
         the number is reused once its previous holder exits. A listening port
         alone proves nothing either: any copy of the same model answers there.
         So the record is believed only when the pid is alive, its creation time
-        matches the recorded start, the port is owned by that same pid, the
-        health check passes, and the server reports the expected model id.
+        is readable and matches the record, the port is owned by that same pid,
+        the health check passes, and the server reports the expected model id.
+
+        ``None`` means "not proven ours". Two checks can fail to answer rather
+        than answer "no": the creation time may be unreadable, and the socket
+        owner may be unverifiable. Neither is evidence of ownership, so neither
+        is accepted — an adopted process is later stopped by pid, and guessing
+        there means signalling whatever inherited the number.
         """
         if record.get("model_name") != model_name:
-            return False
+            return None
 
         port = record["port"]
         if self._is_port_available(port):
-            return False  # nothing is listening there any more
+            return None  # nothing is listening there any more
 
         # A reused pid would adopt, job-bind and later kill a process that has
         # nothing to do with the server this record describes.
         pid = record.get("pid")
         if not isinstance(pid, int) or pid <= 0:
-            return False
+            return None
         if not pid_is_alive(pid):
-            return False
-        recorded_at = record.get("started_at")
+            return None
+
         created_at = await run_io(process_started_at, pid)
-        if recorded_at and created_at is not None:
-            try:
-                recorded_epoch = datetime.fromisoformat(
-                    recorded_at
-                ).timestamp()
-            except ValueError:
-                return False
+        if created_at is None:
+            # Without a creation time, a reused pid cannot be told apart from
+            # the server this record describes.
+            return None
+        recorded_created_at = record.get("process_created_at")
+        if isinstance(recorded_created_at, (int, float)):
             if (
-                abs(created_at - recorded_epoch)
-                > self._PID_START_TOLERANCE_SECONDS
+                abs(created_at - recorded_created_at)
+                > self._PID_START_IDENTITY_SECONDS
             ):
-                return False
+                return None
+        else:
+            # Records written before the creation time was stored only carry
+            # the time the file was written, which trails the real start by
+            # however long the server took to load.
+            recorded_at = record.get("started_at")
+            if recorded_at:
+                try:
+                    recorded_epoch = datetime.fromisoformat(
+                        recorded_at
+                    ).timestamp()
+                except ValueError:
+                    return None
+                if (
+                    abs(created_at - recorded_epoch)
+                    > self._PID_START_TOLERANCE_SECONDS
+                ):
+                    return None
+
         # The port must belong to the recorded process, not merely to *some*
         # server that happens to answer with the same model name.
         owned = await run_io(server_owns_port, port, pid)
-        if owned is False:
-            return False
+        if owned is not True:
+            return None
 
         try:
             async with httpx.AsyncClient(
@@ -937,14 +1018,28 @@ class LlamaCppBackend(BinaryDownloads):
             ) as client:
                 health = await client.get(f"http://127.0.0.1:{port}/health")
                 if health.status_code >= 500:
-                    return False
+                    return None
                 models = await client.get(f"http://127.0.0.1:{port}/v1/models")
                 if models.status_code != 200:
-                    return False
+                    return None
                 data = models.json().get("data", [])
         except (httpx.HTTPError, ValueError):
-            return False
-        return any(item.get("id") == model_name for item in data)
+            return None
+        if not any(item.get("id") == model_name for item in data):
+            return None
+        return created_at
+
+    async def _probe_recorded_server(
+        self,
+        record: dict[str, Any],
+        model_name: str,
+    ) -> bool:
+        """Say whether the recorded server is this same model, still serving."""
+        verified = await self._verified_record_creation_time(
+            record,
+            model_name,
+        )
+        return verified is not None
 
     async def _try_adopt_recorded_server(
         self,
@@ -963,10 +1058,15 @@ class LlamaCppBackend(BinaryDownloads):
             return None
         if requested_port is not None and requested_port != record["port"]:
             return None
-        if not await self._probe_recorded_server(record, model_name):
+        created_at = await self._verified_record_creation_time(
+            record,
+            model_name,
+        )
+        if created_at is None:
             return None
 
         self._adopted_pid = record["pid"]
+        self._adopted_started_at = created_at
         self._server_port = record["port"]
         self._server_model_name = model_name
         self._server_process = None
@@ -1079,6 +1179,7 @@ class LlamaCppBackend(BinaryDownloads):
         self._server_port = None
         self._server_model_name = None
         self._adopted_pid = None
+        self._adopted_started_at = None
         self._server_transitioning = False
         self._clear_server_record()
 
