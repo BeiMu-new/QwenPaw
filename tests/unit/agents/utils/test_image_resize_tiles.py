@@ -9,7 +9,7 @@ cut into consecutive tiles instead, so each part is read at full resolution.
 import base64
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from agentscope.message import Base64Source, DataBlock, Msg
 
@@ -153,3 +153,80 @@ def test_one_tall_image_counts_as_one_but_becomes_several_blocks() -> None:
     assert _size_of(
         base64.b64decode(msg.content[3].source.data),
     ) == (120, 120)
+
+
+def _tall_page(width: int, height: int, rule: int = 40) -> bytes:
+    """A tall PNG with horizontal rules, drawn in bulk so it stays fast."""
+    image = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    for y in range(0, height, rule):
+        draw.line([(0, y), (width, y)], fill=(0, 0, 0))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    image.close()
+    return buffer.getvalue()
+
+
+def test_the_reviewed_screenshot_tiles_into_eight_pieces() -> None:
+    """2540x18410 at a 2576 px limit needs 8 tiles, not a refusal.
+
+    The old cap was 3 and the count ignored the overlap, so this exact image
+    fell through to whole-image downscaling and came out at 355x2576 — body
+    text at about 2 px.
+    """
+    raw = _tall_page(2540, 18410)
+
+    tiles = tile_image_bytes(raw, "image/png", max_side=2576, max_bytes=0)
+
+    assert tiles is not None
+    assert len(tiles) == 8
+    for payload, media_type in tiles:
+        assert media_type == "image/png"
+        width, height = _size_of(payload)
+        assert width == 2540
+        assert height <= 2576
+
+
+def test_a_tile_group_over_the_request_budget_is_not_cut() -> None:
+    """A group that cannot fit is refused whole, never cut and half-sent."""
+    raw = _tall_page(600, 4000)
+
+    assert (
+        tile_image_bytes(
+            raw,
+            "image/png",
+            max_side=1568,
+            max_bytes=0,
+            max_total_bytes=1024,
+        )
+        is None
+    )
+
+
+def test_over_budget_group_falls_back_to_a_single_scaled_image() -> None:
+    """The caller keeps one whole page instead of the second half of one."""
+    raw = _tall_page(2540, 18410)
+    msg = Msg(
+        name="user",
+        role="user",
+        content=[
+            DataBlock(
+                source=Base64Source(
+                    data=base64.b64encode(raw).decode("ascii"),
+                    media_type="image/png",
+                ),
+            ),
+        ],
+    )
+
+    changed = downscale_oversized_images(
+        [msg],
+        max_side=2576,
+        max_bytes=0,
+        max_total_bytes=1024,
+    )
+
+    assert changed == 1
+    assert len(msg.content) == 1
+    width, height = _size_of(base64.b64decode(msg.content[0].source.data))
+    assert (width, height) == (355, 2576)

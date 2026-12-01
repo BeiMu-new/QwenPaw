@@ -40,8 +40,10 @@ _TILE_ASPECT_RATIO = 3.0
 # The short side after scaling, in pixels. Below this, 16 px body text lands
 # under roughly 8 px and vision models stop reading it reliably.
 _TILE_MIN_SHORT_SIDE = 480
-# Beyond this many tiles the payload cost outweighs the benefit.
-_TILE_MAX_COUNT = 3
+# Beyond this many tiles the payload cost outweighs the benefit. The
+# per-request budget is the real gate: a group that does not fit is dropped
+# as a whole before it is cut, so this only rejects a pathological source.
+_TILE_MAX_COUNT = 8
 # Consecutive tiles overlap by this fraction of a tile's length, so a line of
 # text is never cut in half without one tile showing it whole.
 _TILE_OVERLAP_RATIO = 0.05
@@ -236,6 +238,7 @@ def tile_image_bytes(
     *,
     max_side: int,
     max_bytes: int = MAX_INLINE_MEDIA_BYTES,
+    max_total_bytes: int | None = None,
 ) -> list[tuple[bytes, str]] | None:
     """Cut a very tall image into consecutive tiles, or return ``None``.
 
@@ -245,6 +248,12 @@ def tile_image_bytes(
     when the scaled short side would fall below :data:`_TILE_MIN_SHORT_SIDE`,
     the image is cut along its long side instead. Each tile stands on its own
     and is read at the provider's full resolution.
+
+    ``max_total_bytes`` is the budget the whole group has to fit in. Tiles
+    are only emitted when every one of them fits; a group that would exceed
+    it is refused here, so the caller falls back to the single-image path.
+    Cutting first and letting the per-request budget drop the oldest tiles
+    later would send the second half of the page and silently lose the first.
 
     ``None`` means "not a tiling case", and the caller falls back to the
     ordinary downscale. Any failure to decide or encode also returns ``None``:
@@ -269,7 +278,19 @@ def tile_image_bytes(
                 return None
             if short_side * (max_side / long_side) >= _TILE_MIN_SHORT_SIDE:
                 return None
-            count = math.ceil(long_side / max_side)
+            # Consecutive tiles overlap, so the step is shorter than a tile.
+            # Counting with the raw side would understate the number of cuts:
+            # 900x7700 at a 2576 px limit looks like 3 tiles and actually
+            # produces 4.
+            overlap = max(1, int(max_side * _TILE_OVERLAP_RATIO))
+            step = max_side - overlap
+            if step <= 0:
+                return None
+            count = (
+                1 + math.ceil((long_side - max_side) / step)
+                if long_side > max_side
+                else 1
+            )
             if count < 2 or count > _TILE_MAX_COUNT:
                 return None
 
@@ -289,8 +310,8 @@ def tile_image_bytes(
             has_alpha = (
                 "A" in oriented.getbands() or "transparency" in oriented.info
             )
-            overlap = max(1, int(max_side * _TILE_OVERLAP_RATIO))
             tiles: list[tuple[bytes, str]] = []
+            total_bytes = 0
             start = 0
             while start < long_side:
                 end = min(long_side, start + max_side)
@@ -310,6 +331,12 @@ def tile_image_bytes(
                 finally:
                     piece.close()
                 if encoded is None:
+                    return None
+                total_bytes += len(encoded)
+                if (
+                    max_total_bytes is not None
+                    and total_bytes > max_total_bytes
+                ):
                     return None
                 tiles.append((encoded, target))
                 if end >= long_side:
@@ -370,6 +397,7 @@ def _tile_source(
     *,
     max_bytes: int,
     max_side: int,
+    max_total_bytes: int | None = None,
 ) -> list[tuple[bytes, str]] | None:
     """Decode one base64 payload and tile it, or return ``None``."""
     if not data or not media_type.startswith("image/"):
@@ -383,6 +411,7 @@ def _tile_source(
         media_type,
         max_side=max_side,
         max_bytes=max_bytes,
+        max_total_bytes=max_total_bytes,
     )
 
 
@@ -391,6 +420,7 @@ def _rescale_block(
     *,
     max_bytes: int,
     max_side: int,
+    max_total_bytes: int | None = None,
     observed_sides: list[int] | None = None,
 ) -> list[Any] | None:
     """Rescale one base64 image block.
@@ -412,6 +442,7 @@ def _rescale_block(
             media_type,
             max_bytes=max_bytes,
             max_side=max_side,
+            max_total_bytes=max_total_bytes,
         )
         if tiles is not None:
             return [
@@ -448,6 +479,7 @@ def _rescale_block(
             media_type,
             max_bytes=max_bytes,
             max_side=max_side,
+            max_total_bytes=max_total_bytes,
         )
         if tiles is not None:
             return [
@@ -481,6 +513,7 @@ def _rescale_value(
     *,
     max_bytes: int,
     max_side: int,
+    max_total_bytes: int | None = None,
     observed_sides: list[int] | None = None,
 ) -> int:
     """Recursively rescale base64 images in messages and tool results.
@@ -497,6 +530,7 @@ def _rescale_value(
                 item,
                 max_bytes=max_bytes,
                 max_side=max_side,
+                max_total_bytes=max_total_bytes,
                 observed_sides=observed_sides,
             )
             if replacement is None:
@@ -504,6 +538,7 @@ def _rescale_value(
                     item,
                     max_bytes=max_bytes,
                     max_side=max_side,
+                    max_total_bytes=max_total_bytes,
                     observed_sides=observed_sides,
                 )
                 index += 1
@@ -519,6 +554,7 @@ def _rescale_value(
                 value.get(key),
                 max_bytes=max_bytes,
                 max_side=max_side,
+                max_total_bytes=max_total_bytes,
                 observed_sides=observed_sides,
             )
             for key in ("content", "output")
@@ -532,6 +568,7 @@ def _rescale_value(
                 nested,
                 max_bytes=max_bytes,
                 max_side=max_side,
+                max_total_bytes=max_total_bytes,
                 observed_sides=observed_sides,
             )
     return total
@@ -542,12 +579,15 @@ def downscale_oversized_images(
     *,
     max_bytes: int = MAX_INLINE_MEDIA_BYTES,
     max_side: int = MAX_IMAGE_SIDE,
+    max_total_bytes: int | None = None,
     observed_sides: list[int] | None = None,
 ) -> int:
     """Rescale oversized images on a request copy. Returns the count changed.
 
     The two limits are passed in rather than read from module constants so a
     provisioned formatter and this pass cannot disagree about what fits.
+    ``max_total_bytes`` is the per-request media budget; a tiled image is only
+    cut when all of its tiles fit inside it.
 
     ``observed_sides`` collects the longest side of every image inspected,
     including the ones that already fit, so a caller that has to choose a
@@ -557,6 +597,7 @@ def downscale_oversized_images(
         msgs,
         max_bytes=max_bytes,
         max_side=max_side,
+        max_total_bytes=max_total_bytes,
         observed_sides=observed_sides,
     )
 
@@ -566,6 +607,7 @@ async def downscale_oversized_images_async(
     *,
     max_bytes: int = MAX_INLINE_MEDIA_BYTES,
     max_side: int = MAX_IMAGE_SIDE,
+    max_total_bytes: int | None = None,
     observed_sides: list[int] | None = None,
 ) -> int:
     """Rescale a request copy without blocking the event loop.
@@ -580,6 +622,7 @@ async def downscale_oversized_images_async(
         msgs,
         max_bytes=max_bytes,
         max_side=max_side,
+        max_total_bytes=max_total_bytes,
         observed_sides=observed_sides,
     )
 

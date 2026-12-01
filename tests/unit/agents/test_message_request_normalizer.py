@@ -1021,6 +1021,47 @@ def test_partial_strip_marks_the_omission():
     assert output[0].text == MEDIA_UNSUPPORTED_PLACEHOLDER
 
 
+def test_historical_omission_drops_the_success_line():
+    """A recorded omission must not keep the ``Image loaded`` claim.
+
+    The strip path replaces the success line beside the media it drops; the
+    historical omission path used to replace only the media block, so the
+    result carried both ``[image/png omitted ...]`` and
+    ``Image loaded: photo.png`` — the model was told both that it received
+    the image and that it did not.
+    """
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[
+            ToolResultBlock(
+                id="call_1",
+                name="view_image",
+                output=[
+                    DataBlock(
+                        id="image",
+                        source=URLSource(
+                            url="file:///tmp/photo.png",
+                            media_type="image/png",
+                        ),
+                    ),
+                    TextBlock(text="Image loaded: photo.png"),
+                ],
+            ),
+        ],
+        metadata={"qwenpaw_omitted_media_ids": ["image"]},
+    )
+
+    _omit_rejected_media([msg])
+
+    output = msg.content[0].output
+    assert isinstance(output, list)
+    assert len(output) == 1
+    assert isinstance(output[0], TextBlock)
+    assert output[0].text.startswith("[image/png omitted")
+    assert "Image loaded" not in output[0].text
+
+
 def test_fully_stripped_block_still_uses_placeholder():
     """The all-media case collapses to a single placeholder string."""
     msg = Msg(

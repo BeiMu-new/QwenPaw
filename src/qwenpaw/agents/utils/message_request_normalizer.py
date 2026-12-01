@@ -237,6 +237,7 @@ def _omit_rejected_media(msgs: list[Msg]) -> None:
             continue
         reason = _omitted_reason(msg)
         for blocks in _media_block_lists(msg):
+            replaced_media = False
             for index, block in enumerate(blocks):
                 block_id = _get(block, "id")
                 if (
@@ -248,6 +249,21 @@ def _omit_rejected_media(msgs: list[Msg]) -> None:
                         id=block_id,
                         text=_media_placeholder(block, reason),
                     )
+                    replaced_media = True
+            if not replaced_media:
+                continue
+            # The success line beside the media still says the model received
+            # a file this request does not carry. Drop it together with the
+            # media it announces: leaving it is the misreading #8629 reports
+            # for the strip path, and this historical omission path had the
+            # same gap.
+            kept = [
+                item
+                for item in blocks
+                if not _is_media_loaded_announcement(item)
+            ]
+            if len(kept) != len(blocks):
+                blocks[:] = kept
 
 
 def _clean_provider_specific_fields(
@@ -728,6 +744,7 @@ async def normalize_messages_for_model_request_async(
     strip_video: bool = False,
     max_bytes: int = MAX_INLINE_MEDIA_BYTES,
     max_side: int = MAX_IMAGE_SIDE,
+    max_total_bytes: int | None = None,
     observed_sides: list[int] | None = None,
 ) -> list[Msg]:
     """Prepare a provider request copy, downscaling images off the loop.
@@ -738,7 +755,9 @@ async def normalize_messages_for_model_request_async(
 
     ``max_bytes`` and ``max_side`` are resolved by the caller from the
     provisioned formatter, so this pass shrinks an image to the same limits
-    the formatter will later enforce.
+    the formatter will later enforce. ``max_total_bytes`` is the per-request
+    media budget; a tall image is only cut into tiles when the whole group
+    fits inside it.
 
     ``observed_sides`` collects the longest side of every image inspected,
     so a rejection can be answered with a rendition smaller than the image
@@ -757,6 +776,7 @@ async def normalize_messages_for_model_request_async(
         normalized,
         max_bytes=max_bytes,
         max_side=max_side,
+        max_total_bytes=max_total_bytes,
         observed_sides=observed_sides,
     )
     return normalized

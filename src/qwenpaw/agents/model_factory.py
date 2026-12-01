@@ -63,6 +63,7 @@ from ..providers.capping_formatter import (
     CappingFormatterMixin,
     MAX_IMAGE_SIDE,
     MAX_INLINE_MEDIA_BYTES,
+    MAX_TOTAL_INLINE_MEDIA_BYTES,
     SEEN_MEDIA_KEYS as _FORMATTER_SEEN_MEDIA_KEYS,
     inline_media_size as _inline_media_size,
     media_dedup_key as _anthropic_media_dedup_key,
@@ -721,6 +722,17 @@ async def _normalize_messages_for_formatter(
     max_image_side = int(
         getattr(formatter_instance, "max_image_side", MAX_IMAGE_SIDE),
     )
+    # A tall screenshot is only cut into tiles when the whole group fits the
+    # per-request media budget. Without passing it here the tiling pass would
+    # produce tiles the formatter then drops from the front, sending the
+    # second half of the page and losing the first.
+    max_total_bytes = int(
+        getattr(
+            formatter_instance,
+            "max_total_bytes",
+            MAX_TOTAL_INLINE_MEDIA_BYTES,
+        ),
+    )
     observed_sides: list[int] = []
     normalized_msgs = await normalize_messages_for_model_request_async(
         msgs,
@@ -730,6 +742,7 @@ async def _normalize_messages_for_formatter(
         strip_video=strip_video,
         max_bytes=max_bytes,
         max_side=max_image_side,
+        max_total_bytes=max_total_bytes,
         observed_sides=observed_sides,
     )
     # Remember the largest image this request actually carried. A rejection
