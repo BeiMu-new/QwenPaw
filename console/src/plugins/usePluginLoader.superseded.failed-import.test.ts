@@ -9,6 +9,7 @@ import {
   ensureFrontendPlugin,
   loadAllPlugins,
   reloadFrontendPlugin,
+  reloadPawApp,
   resetPawAppLoaderForTests,
 } from "./usePluginLoader";
 import {
@@ -277,6 +278,53 @@ describe("frontend plugin loader superseded reloads", () => {
     await expect(reloadFrontendPlugin("A")).rejects.toThrow(/partial boom/);
 
     // Both routes belonged to the forced rebuild; neither may survive it.
+    expect(routeRegistry.snapshot()).toEqual([]);
+    expect(getPluginSdkDeclaration("A")).toBeUndefined();
+  });
+
+  it("uninstalls a forced reload that leaves its app route unregistered", async () => {
+    // Reviewer repro: the new build imports cleanly but never registers
+    // `/apps/A`. The forced reload already removed the old routes, then the
+    // route check throws. Cleanup used to be skipped because the plugin was
+    // running before the reload, leaving the declaration (and any theme
+    // override) of a build that has no route at all.
+    let entryFetches = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) {
+        entryFetches += 1;
+        return new Response(
+          entryFetches === 1
+            ? 'globalThis.__registerRoute("A");'
+            : "export default true",
+          { status: 200 },
+        );
+      }
+      if (url.includes("/frontend_plugin")) return jsonResponse(RECORD);
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    URL.createObjectURL = vi.fn(() => {
+      blobSeq += 1;
+      const body =
+        entryFetches === 1
+          ? 'globalThis.__registerRoute("A");'
+          : "export default true";
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
+    expect(routeRegistry.snapshot().map((row) => row.path)).toEqual([
+      "/apps/A",
+    ]);
+
+    await expect(reloadPawApp("A")).rejects.toThrow(/did not register/i);
+
+    // The forced reload replaced the old build, so nothing of the new one may
+    // stay behind when it turns out to be unusable.
     expect(routeRegistry.snapshot()).toEqual([]);
     expect(getPluginSdkDeclaration("A")).toBeUndefined();
   });

@@ -345,7 +345,11 @@ class PluginLoadSuperseded extends Error {}
  */
 async function executePluginScript(
   plugin: FrontendPluginInfo,
-  options: { force?: boolean } = {},
+  options: {
+    force?: boolean;
+    /** Called once this attempt has removed the previous runtime. */
+    onRuntimeDropped?: () => void;
+  } = {},
 ): Promise<boolean> {
   const entryUrl = resolveUrl(plugin.id, plugin.frontend_entry!);
   const response = await fetch(entryUrl, { headers: authHeaders() });
@@ -391,6 +395,7 @@ async function executePluginScript(
   if (options.force) {
     dropRuntime(plugin.id);
     runtimeDropped = true;
+    options.onRuntimeDropped?.();
   }
   // Install the declaration after the drop: `dropRuntime` withdraws it along
   // with the runtime, and the new build needs it before its script runs.
@@ -578,6 +583,15 @@ function loadFrontendPlugin(
     // import would always answer "not running" — and the running build would be
     // torn down exactly when it should have been left alone.
     const wasRunning = executedPluginIds.has(pluginId);
+    // Set by `executePluginScript` once it has removed the previous runtime.
+    // Cleanup keys off this instead of `wasRunning`: a forced reload that has
+    // already dropped the runtime must not leave its replacement half
+    // installed, while a failure before the drop must leave the live build
+    // alone.
+    let runtimeReplaced = false;
+    const onRuntimeDropped = () => {
+      runtimeReplaced = true;
+    };
     try {
       await refreshHarnessCatalog().catch(() => {});
       if (!canExecute(plugin)) {
@@ -595,6 +609,7 @@ function loadFrontendPlugin(
       }
       let executed = await executePluginScript(plugin, {
         force: options.force,
+        onRuntimeDropped,
       });
       if (!executed) {
         // The record in hand is no longer this plugin's newest definition, so
@@ -629,6 +644,7 @@ function loadFrontendPlugin(
         }
         executed = await executePluginScript(settled, {
           force: options.force,
+          onRuntimeDropped,
         });
         if (!executed) {
           throw new PluginLoadSuperseded(
@@ -640,13 +656,15 @@ function loadFrontendPlugin(
         throw new Error(`PawApp ${pluginId} did not register its app route`);
       }
     } catch (error) {
-      // `wasRunning` covers only the window before the import: a failed entry
-      // request or a failed dependency load never touched the running plugin,
-      // so leaving it alone is the honest outcome. Once the import starts, the
-      // runtime is already gone and a failure must leave the plugin uninstalled
-      // — restoring half of it would be worse than a clean absence.
-      if (!(error instanceof PluginLoadSuperseded) && !wasRunning) {
-        dropRuntime(pluginId);
+      // Clean up when this attempt already replaced the running build, or when
+      // there was none to begin with. A failure before the replacement — an
+      // entry request answering 500, a dependency load throwing — leaves the
+      // live build untouched, and tearing it down would punish a plugin that
+      // did nothing wrong. A failure after the replacement, including one where
+      // the import succeeded but the route never appeared, must leave nothing
+      // behind: half-installed is worse than absent.
+      if (!(error instanceof PluginLoadSuperseded)) {
+        if (runtimeReplaced || !wasRunning) dropRuntime(pluginId);
       }
       throw error;
     }
