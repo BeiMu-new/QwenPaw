@@ -27,14 +27,27 @@ export function setPluginSdkDeclaration(
   });
 }
 
+/**
+ * Replace the registry with the declarations from one plugin list.
+ *
+ * `keep` names plugins whose runtime is still loaded. Their declarations
+ * survive even when this list omits them: a list can briefly lack a plugin that
+ * is running (a failed validation, a swap window), and clearing its entry would
+ * make its next `overrideTokens` call report "declares no SDK" even though its
+ * own manifest was never in question.
+ */
 export function replacePluginSdkDeclarations(
   rows: readonly {
     id: string;
     sdkVersion?: string;
     sdkCapabilities?: readonly string[];
   }[],
+  options: { keep?: readonly string[] } = {},
 ): void {
-  declarations.clear();
+  const keep = new Set(options.keep ?? []);
+  for (const id of [...declarations.keys()]) {
+    if (!keep.has(id)) declarations.delete(id);
+  }
   for (const row of rows) {
     if (!row.sdkVersion) continue;
     declarations.set(row.id, {
@@ -48,6 +61,17 @@ export function getPluginSdkDeclaration(
   pluginId: string,
 ): PluginSdkDeclaration | undefined {
   return declarations.get(pluginId);
+}
+
+/**
+ * Drop one plugin's declaration.
+ *
+ * Used when a plugin stops being installed: a failed import leaves nothing
+ * running, so leaving its declaration behind would keep answering capability
+ * checks for a plugin that is not there.
+ */
+export function clearPluginSdkDeclaration(id: string): void {
+  declarations.delete(id);
 }
 
 export function clearPluginSdkDeclarations(): void {

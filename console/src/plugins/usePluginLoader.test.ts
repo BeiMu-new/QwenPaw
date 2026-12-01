@@ -5,6 +5,7 @@ import { routeRegistry } from "./registry/store";
 import { harnessRegistry } from "./harnesses";
 import { loadHostUiDependencies } from "./hostUiDependencies";
 import {
+  __flushLoads,
   fetchFrontendPlugins,
   loadAllPlugins,
   loadPawApp,
@@ -23,6 +24,8 @@ vi.mock("./hostUiDependencies", () => ({
 
 const originalCreateObjectUrl = URL.createObjectURL;
 const originalRevokeObjectUrl = URL.revokeObjectURL;
+/** Tests that read back the executed script swap `Blob`; restore it here. */
+const originalBlob = globalThis.Blob;
 
 /**
  * Monotonic suffix for every data URL this file builds.
@@ -50,7 +53,11 @@ function plugin(id: string, type: string) {
 }
 
 describe("frontend plugin loader", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    // Let any load the previous case left in flight finish against its own
+    // mocks. A leftover list request would otherwise land mid-case and rewrite
+    // `latestRecords`, making the plugin under test look superseded.
+    await __flushLoads();
     resetPawAppLoaderForTests();
     routeRegistry.__resetForTests();
     harnessRegistry.syncCatalog([]);
@@ -67,6 +74,9 @@ describe("frontend plugin loader", () => {
   afterEach(() => {
     URL.createObjectURL = originalCreateObjectUrl;
     URL.revokeObjectURL = originalRevokeObjectUrl;
+    globalThis.Blob = originalBlob;
+    delete (globalThis as typeof globalThis & { __registerRoute?: unknown })
+      .__registerRoute;
     delete (globalThis as typeof globalThis & { __registerNotes?: () => void })
       .__registerNotes;
   });
@@ -855,7 +865,6 @@ describe("frontend plugin loader", () => {
       )}`;
     });
 
-    let catalogCalls = 0;
     const fetchMock = vi.spyOn(globalThis, "fetch");
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
@@ -865,7 +874,6 @@ describe("frontend plugin loader", () => {
         return new Response("export default true", { status: 200 });
       }
       if (url.includes("/frontend_plugin")) {
-        catalogCalls += 1;
         return jsonResponse([
           plugin("A", "app"),
           plugin("B", "app"),
@@ -967,13 +975,46 @@ describe("frontend plugin loader", () => {
     ]);
   });
 
-  it("keeps a plugin registered when a superseded catalog omits it", async () => {
-    // Reviewer repro (case 2): B's catalog request records the current version
-    // of A, then A's superseded retry receives a list that predates A's
-    // install. That response used to remove A's runtime without ever reaching
-    // the stale-record check, so reloadFrontendPlugin("A") resolved while
-    // /apps/A was gone. "Missing from this response" is not "missing from the
-    // current catalog".
+  it("keeps the declaration of a loaded plugin a listing omits", async () => {
+    // A list can briefly lack a plugin that is still running. Its runtime was
+    // never torn down, so its next overrideTokens call must still find the
+    // declaration the plugin's own manifest carries.
+    const declared = (id: string) => ({
+      ...plugin(id, "app"),
+      sdk_version: "1.2.0",
+      sdk_capabilities: ["themeTokens"],
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    let lists = 0;
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) {
+        return new Response("export default true", { status: 200 });
+      }
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        return jsonResponse(
+          lists === 1 ? [declared("A"), declared("B")] : [declared("B")],
+        );
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    await loadAllPlugins();
+    expect(getPluginSdkDeclaration("A")?.capabilities).toEqual(["themeTokens"]);
+
+    // A disappears from the next listing without its runtime being removed.
+    await fetchFrontendPlugins();
+    expect(getPluginSdkDeclaration("A")?.capabilities).toEqual(["themeTokens"]);
+  });
+
+  it("removes the route when the newest catalog really dropped the plugin", async () => {
+    // Counterpart to the two cases above: when the list that ends up current
+    // does not mention the plugin at all, the plugin is genuinely gone. Its
+    // runtime and /apps/<id> must go with it — "superseded" must not become an
+    // excuse to keep a deleted plugin alive forever.
     const runtime = globalThis as typeof globalThis & {
       __registerRoute?: (source: string) => void;
     };
@@ -986,9 +1027,11 @@ describe("frontend plugin loader", () => {
     };
 
     const both = () => [plugin("A", "app"), plugin("B", "app")];
-    const entryQueue: string[] = [];
+    const entryCalls: string[] = [];
+    let nextEntry = 0;
     URL.createObjectURL = vi.fn(() => {
-      const id = entryQueue.shift() ?? "?";
+      const id = entryCalls[nextEntry] ?? "?";
+      nextEntry += 1;
       blobSeq += 1;
       return `data:text/javascript,${encodeURIComponent(
         `globalThis.__registerRoute(${JSON.stringify(id)})//${blobSeq}`,
@@ -999,10 +1042,6 @@ describe("frontend plugin loader", () => {
     const second = new Promise<Response>((resolve) => {
       releaseSecond = resolve;
     });
-    let releaseFourth!: (response: Response) => void;
-    const fourth = new Promise<Response>((resolve) => {
-      releaseFourth = resolve;
-    });
 
     let listCalls = 0;
     const fetchMock = vi.spyOn(globalThis, "fetch");
@@ -1010,16 +1049,14 @@ describe("frontend plugin loader", () => {
       const url = String(input);
       if (url.includes("/files/")) {
         const match = url.match(/frontend_plugin\/([^/]+)\/files/);
-        entryQueue.push(match ? match[1] : "?");
+        entryCalls.push(match ? match[1] : "?");
         return new Response("export default true", { status: 200 });
       }
       if (url.includes("/frontend_plugin")) {
         listCalls += 1;
         if (listCalls === 1) return jsonResponse(both());
-        if (listCalls === 2) return second; // A's first list, held
-        if (listCalls === 3) return jsonResponse(both()); // B's list, current
-        if (listCalls === 4) return fourth; // A's retry, held
-        return jsonResponse(both()); // a newer list keeps A current
+        if (listCalls === 2) return second; // A's list; the newest one is held
+        return jsonResponse([plugin("B", "app")]); // A was uninstalled
       }
       if (url.includes("/agents/backends"))
         return jsonResponse({ backends: [] });
@@ -1027,116 +1064,18 @@ describe("frontend plugin loader", () => {
     });
 
     await expect(loadAllPlugins()).resolves.toEqual({ loaded: 2, failed: [] });
-    expect(
-      routeRegistry
-        .snapshot()
-        .map((row) => row.source)
-        .sort(),
-    ).toEqual(["A", "B"]);
 
     const reloadA = reloadPawApp("A");
     await new Promise((resolve) => setTimeout(resolve, 0));
-    await expect(reloadPawApp("B")).resolves.toBeUndefined();
-
-    // A's first list is stale and omits A entirely.
+    // The list that ends up current does not contain A.
     releaseSecond(jsonResponse([plugin("B", "app")]));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    // A retried; before that answer lands another list refreshes A.
-    await fetchFrontendPlugins();
-    releaseFourth(jsonResponse([plugin("B", "app")]));
 
-    await expect(reloadA).rejects.toBeTruthy();
-    // The newest catalog still lists A, so its runtime must survive.
+    await expect(reloadA).rejects.toThrow(/not found/i);
     expect(
       routeRegistry
         .snapshot()
         .map((row) => row.source)
         .sort(),
-    ).toEqual(["A", "B"]);
-  });
-
-  it("keeps a plugin registered when a superseded catalog lists an older build", async () => {
-    // Reviewer repro (case 1): a stale response carries the previous build of
-    // A. A forced reload used to delete A's runtime before fetching the
-    // candidate entry, so rejecting the old record left /apps/A missing.
-    const runtime = globalThis as typeof globalThis & {
-      __registerRoute?: (source: string) => void;
-    };
-    runtime.__registerRoute = (source: string) => {
-      routeRegistry.add(source, {
-        id: `${source}.page`,
-        path: `/apps/${source}`,
-        component: () => null,
-      });
-    };
-
-    const build = (version: string) => [{ ...plugin("A", "app"), version }];
-    const entryQueue: string[] = [];
-    URL.createObjectURL = vi.fn(() => {
-      const id = entryQueue.shift() ?? "?";
-      blobSeq += 1;
-      return `data:text/javascript,${encodeURIComponent(
-        `globalThis.__registerRoute(${JSON.stringify(id)})//${blobSeq}`,
-      )}`;
-    });
-
-    let releaseSecond!: (response: Response) => void;
-    const second = new Promise<Response>((resolve) => {
-      releaseSecond = resolve;
-    });
-    let releaseFourth!: (response: Response) => void;
-    const fourth = new Promise<Response>((resolve) => {
-      releaseFourth = resolve;
-    });
-
-    let listCalls = 0;
-    const fetchMock = vi.spyOn(globalThis, "fetch");
-    fetchMock.mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes("/files/")) {
-        const match = url.match(/frontend_plugin\/([^/]+)\/files/);
-        entryQueue.push(match ? match[1] : "?");
-        return new Response("export default true", { status: 200 });
-      }
-      if (url.includes("/frontend_plugin")) {
-        listCalls += 1;
-        if (listCalls === 1) return jsonResponse(build("1.0.0"));
-        if (listCalls === 2) return second; // A's first list, old build
-        if (listCalls === 3) return jsonResponse(build("2.0.0")); // newer build
-        if (listCalls === 4) return fourth; // A's retry, still the old build
-        return jsonResponse(build("2.0.0"));
-      }
-      if (url.includes("/agents/backends"))
-        return jsonResponse({ backends: [] });
-      return new Response("export default true", { status: 200 });
-    });
-
-    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
-    expect(
-      routeRegistry
-        .snapshot()
-        .map((row) => row.source)
-        .sort(),
-    ).toEqual(["A"]);
-
-    const reloadA = reloadPawApp("A");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    // A newer list moves A to 2.0.0 while A's own list is still in flight.
-    await fetchFrontendPlugins();
-    // A's first answer is stale and carries 1.0.0.
-    releaseSecond(jsonResponse(build("1.0.0")));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    // A retried; another list keeps 2.0.0 current before that answer lands.
-    await fetchFrontendPlugins();
-    releaseFourth(jsonResponse(build("1.0.0")));
-
-    await expect(reloadA).rejects.toBeTruthy();
-    // The superseded 1.0.0 attempt must not tear down the running plugin.
-    expect(
-      routeRegistry
-        .snapshot()
-        .map((row) => row.source)
-        .sort(),
-    ).toEqual(["A"]);
+    ).toEqual(["B"]);
   });
 });

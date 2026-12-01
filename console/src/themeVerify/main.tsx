@@ -15,7 +15,7 @@ import { installThemeTokenSync } from "../plugins/themeTokens";
 import { installHostExternals } from "../plugins/hostExternals";
 import { installHostSdk } from "../plugins/hostSdk/install";
 import { chatExtensions } from "../plugins/registry/chatExtensions";
-import { setPluginSdkDeclaration } from "../plugins/registry/pluginSdk";
+import { fetchFrontendPlugins } from "../plugins/usePluginLoader";
 import BackendLoadingPage from "../tauri/BackendLoadingPage";
 
 interface ProbeToken {
@@ -65,11 +65,48 @@ function readComputed(selector: string): Record<string, string> {
   };
 }
 
+/**
+ * Answer the plugin list with the same shape the backend sends, so the probe's
+ * declarations arrive through the real manifest → list → registry path instead
+ * of being written into the registry by hand.
+ *
+ * `probe-raw` is deliberately left out: it exists to prove an undeclared plugin
+ * is refused.
+ */
+async function installProbeCatalog(): Promise<void> {
+  const original = window.fetch;
+  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    // Match only the list endpoint. `/frontend_plugin/<id>/files/...` also
+    // contains the substring, and answering an entry fetch with JSON would make
+    // this probe lie about any future path that loads plugins.
+    if (String(input).endsWith("/frontend_plugin")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify(
+            ["probe", "p-lower", "p-upper"].map((id) => ({
+              id,
+              name: id,
+              plugin_type: "app",
+              frontend_entry: "dist/index.js",
+              sdk_version: "1.2.0",
+              sdk_capabilities: ["themeTokens"],
+            })),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    }
+    return original(input, init);
+  }) as typeof window.fetch;
+  await fetchFrontendPlugins();
+}
+
 async function bootstrap(): Promise<void> {
   await i18nReady;
   installHostExternals();
   installHostSdk();
   installThemeTokenSync();
+  await installProbeCatalog();
 
   const root = document.getElementById("root");
   if (!root) throw new Error("theme-verify: missing #root");
@@ -106,12 +143,8 @@ async function bootstrap(): Promise<void> {
 
   const probe: ThemeProbe = {
     override(pluginId, tokens) {
-      // The public API is gated on the plugin's declared SDK, so declare it
-      // first — that is what the backend sends for a real plugin.
-      setPluginSdkDeclaration(pluginId, {
-        version: "1.2.0",
-        capabilities: ["themeTokens"],
-      });
+      // The probe's declarations came in with the mocked plugin list, so this
+      // goes through the same gate a real plugin does.
       handles.get(pluginId)?.dispose();
       handles.set(
         pluginId,
