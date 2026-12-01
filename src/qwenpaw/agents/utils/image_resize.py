@@ -13,6 +13,7 @@ media later. Two properties matter more than shrinking:
 from __future__ import annotations
 
 import base64
+import math
 from io import BytesIO
 from typing import Any
 
@@ -30,6 +31,20 @@ _RESCALABLE_MEDIA_TYPES = frozenset(
 )
 _QUALITY_STEPS = (85, 70, 55)
 _MAX_REDUCTIONS = 3
+
+# A screenshot of a long page is often taller than it is wide by an order of
+# magnitude. Shrinking it to a provider's side limit keeps the whole page but
+# makes the text unreadable, so above this ratio the image is cut into
+# consecutive tiles instead. Each tile is then read at full resolution.
+_TILE_ASPECT_RATIO = 3.0
+# The short side after scaling, in pixels. Below this, 16 px body text lands
+# under roughly 8 px and vision models stop reading it reliably.
+_TILE_MIN_SHORT_SIDE = 480
+# Beyond this many tiles the payload cost outweighs the benefit.
+_TILE_MAX_COUNT = 3
+# Consecutive tiles overlap by this fraction of a tile's length, so a line of
+# text is never cut in half without one tile showing it whole.
+_TILE_OVERLAP_RATIO = 0.05
 
 
 def _encode(
@@ -184,6 +199,135 @@ def downscale_image_bytes(
     return _emit(image_bytes, media_type)
 
 
+def _encode_within_budget(
+    image: Image.Image,
+    media_type: str,
+    has_alpha: bool,
+    max_bytes: int,
+) -> bytes | None:
+    """Encode *image* under *max_bytes*, halving it at most ``_MAX_REDUCTIONS``.
+
+    Returns the encoded image bytes, matching :func:`_encode`.
+    """
+    quality_steps: tuple[int | None, ...] = (
+        (None,) if media_type == "image/png" else _QUALITY_STEPS
+    )
+    candidate = image
+    for _ in range(_MAX_REDUCTIONS):
+        for quality in quality_steps:
+            encoded = _encode(candidate, media_type, has_alpha, quality)
+            if encoded and (max_bytes <= 0 or len(encoded) <= max_bytes):
+                return encoded
+        if candidate.size == (1, 1):
+            return None
+        candidate = candidate.resize(
+            (
+                max(1, candidate.width // 2),
+                max(1, candidate.height // 2),
+            ),
+            Image.Resampling.LANCZOS,
+        )
+    return None
+
+
+def tile_image_bytes(
+    image_bytes: bytes,
+    media_type: str,
+    *,
+    max_side: int,
+    max_bytes: int = MAX_INLINE_MEDIA_BYTES,
+) -> list[tuple[bytes, str]] | None:
+    """Cut a very tall image into consecutive tiles, or return ``None``.
+
+    Shrinking a 2540x18410 screenshot to a 2576 px long edge keeps every
+    pixel of the page and leaves the text at about 2 px — the request passes
+    and the model answers as if it read something. Above a 3:1 aspect ratio,
+    when the scaled short side would fall below :data:`_TILE_MIN_SHORT_SIDE`,
+    the image is cut along its long side instead. Each tile stands on its own
+    and is read at the provider's full resolution.
+
+    ``None`` means "not a tiling case", and the caller falls back to the
+    ordinary downscale. Any failure to decide or encode also returns ``None``:
+    this pass can only improve the odds of being understood, never make the
+    request worse.
+    """
+    if max_side <= 0:
+        return None
+    created: Image.Image | None = None
+    try:
+        with Image.open(BytesIO(image_bytes)) as opened:
+            if getattr(opened, "n_frames", 1) > 1:
+                return None
+            width, height = opened.size
+            long_side, short_side = max(width, height), min(width, height)
+            if short_side <= 0 or long_side <= 0:
+                return None
+            # Only very tall images are tiled. A wide panorama shrunk to the
+            # side limit is still legible at a glance, and cutting it would
+            # change the message shape for no gain.
+            if height <= width * _TILE_ASPECT_RATIO:
+                return None
+            if short_side * (max_side / long_side) >= _TILE_MIN_SHORT_SIDE:
+                return None
+            count = math.ceil(long_side / max_side)
+            if count < 2 or count > _TILE_MAX_COUNT:
+                return None
+
+            opened.load()
+            oriented = ImageOps.exif_transpose(opened)
+            if oriented is None:
+                oriented = opened.copy()
+            created = oriented
+            width, height = oriented.size
+            long_side, short_side = max(width, height), min(width, height)
+            vertical = height >= width
+            target = (
+                media_type
+                if media_type in _RESCALABLE_MEDIA_TYPES
+                else "image/png"
+            )
+            has_alpha = (
+                "A" in oriented.getbands() or "transparency" in oriented.info
+            )
+            overlap = max(1, int(max_side * _TILE_OVERLAP_RATIO))
+            tiles: list[tuple[bytes, str]] = []
+            start = 0
+            while start < long_side:
+                end = min(long_side, start + max_side)
+                box = (
+                    (0, start, width, end)
+                    if vertical
+                    else (start, 0, end, height)
+                )
+                piece = oriented.crop(box)
+                try:
+                    encoded = _encode_within_budget(
+                        piece,
+                        target,
+                        has_alpha,
+                        max_bytes,
+                    )
+                finally:
+                    piece.close()
+                if encoded is None:
+                    return None
+                tiles.append((encoded, target))
+                if end >= long_side:
+                    break
+                start = max(0, end - overlap)
+            return tiles
+    except (
+        Image.DecompressionBombError,
+        OSError,
+        UnidentifiedImageError,
+        ValueError,
+    ):
+        return None
+    finally:
+        if created is not None:
+            created.close()
+
+
 def _rescale_source(
     source_data: str,
     media_type: str,
@@ -220,49 +364,116 @@ def _rescale_source(
     return base64.b64encode(scaled).decode("ascii"), scaled_type
 
 
+def _tile_source(
+    data: str,
+    media_type: str,
+    *,
+    max_bytes: int,
+    max_side: int,
+) -> list[tuple[bytes, str]] | None:
+    """Decode one base64 payload and tile it, or return ``None``."""
+    if not data or not media_type.startswith("image/"):
+        return None
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return tile_image_bytes(
+        raw,
+        media_type,
+        max_side=max_side,
+        max_bytes=max_bytes,
+    )
+
+
 def _rescale_block(
     block: Any,
     *,
     max_bytes: int,
     max_side: int,
     observed_sides: list[int] | None = None,
-) -> int:
-    """Rescale one base64 image block in place. Returns 1 when changed."""
+) -> list[Any] | None:
+    """Rescale one base64 image block.
+
+    Returns the replacement blocks, or ``None`` when nothing changed. A tall
+    image produces several blocks instead of one, so the caller splices the
+    returned list in place rather than assigning a single value.
+    """
     if isinstance(block, dict):
         if block.get("type") not in ("data", "image"):
-            return 0
+            return None
         source = block.get("source")
         if not isinstance(source, dict) or source.get("type") != "base64":
-            return 0
+            return None
+        data = str(source.get("data") or "")
+        media_type = str(source.get("media_type") or "")
+        tiles = _tile_source(
+            data,
+            media_type,
+            max_bytes=max_bytes,
+            max_side=max_side,
+        )
+        if tiles is not None:
+            return [
+                {
+                    **block,
+                    "source": {
+                        **source,
+                        "data": base64.b64encode(tile).decode("ascii"),
+                        "media_type": tile_type,
+                    },
+                }
+                for tile, tile_type in tiles
+            ]
         replaced = _rescale_source(
-            str(source.get("data") or ""),
-            str(source.get("media_type") or ""),
+            data,
+            media_type,
             max_bytes=max_bytes,
             max_side=max_side,
             observed_sides=observed_sides,
         )
         if replaced is None:
-            return 0
+            return None
         source["data"], source["media_type"] = replaced
-        return 1
+        return [block]
 
     if isinstance(block, DataBlock):
         source = block.source
         if not isinstance(source, Base64Source):
-            return 0
+            return None
+        data = str(source.data or "")
+        media_type = str(source.media_type or "")
+        tiles = _tile_source(
+            data,
+            media_type,
+            max_bytes=max_bytes,
+            max_side=max_side,
+        )
+        if tiles is not None:
+            return [
+                block.model_copy(
+                    update={
+                        "source": Base64Source(
+                            data=base64.b64encode(tile).decode("ascii"),
+                            media_type=tile_type,
+                        ),
+                    },
+                )
+                for tile, tile_type in tiles
+            ]
         replaced = _rescale_source(
-            str(source.data or ""),
-            str(source.media_type or ""),
+            data,
+            media_type,
             max_bytes=max_bytes,
             max_side=max_side,
             observed_sides=observed_sides,
         )
         if replaced is None:
-            return 0
+            return None
         data, new_media_type = replaced
         block.source = Base64Source(data=data, media_type=new_media_type)
-        return 1
-    return 0
+        return [block]
+    return None
 
 
 def _rescale_value(
@@ -272,26 +483,35 @@ def _rescale_value(
     max_side: int,
     observed_sides: list[int] | None = None,
 ) -> int:
-    """Recursively rescale base64 images in messages and tool results."""
-    changed = _rescale_block(
-        value,
-        max_bytes=max_bytes,
-        max_side=max_side,
-        observed_sides=observed_sides,
-    )
-    if changed:
-        return changed
+    """Recursively rescale base64 images in messages and tool results.
 
+    Counts source images, not emitted blocks: one screenshot cut into three
+    tiles is still one image on the request's ledger.
+    """
     if isinstance(value, list):
-        return sum(
-            _rescale_value(
+        total = 0
+        index = 0
+        while index < len(value):
+            item = value[index]
+            replacement = _rescale_block(
                 item,
                 max_bytes=max_bytes,
                 max_side=max_side,
                 observed_sides=observed_sides,
             )
-            for item in value
-        )
+            if replacement is None:
+                total += _rescale_value(
+                    item,
+                    max_bytes=max_bytes,
+                    max_side=max_side,
+                    observed_sides=observed_sides,
+                )
+                index += 1
+            else:
+                value[index : index + 1] = replacement
+                total += 1
+                index += len(replacement)
+        return total
 
     if isinstance(value, dict):
         return sum(
