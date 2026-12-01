@@ -67,11 +67,22 @@ describe("frontend plugin loader superseded reloads", () => {
     URL.revokeObjectURL = vi.fn();
     const runtime = globalThis as typeof globalThis & {
       __registerRoute?: (source: string) => void;
+      __registerPartial?: () => void;
     };
     runtime.__registerRoute = (source: string) => {
       routeRegistry.add(source, {
         id: `${source}.page`,
         path: `/apps/${source}`,
+        component: () => null,
+      });
+    };
+    // A build that gets partway through its own registration before throwing:
+    // the route is owned by the same plugin id, so it must go when that build
+    // is rejected.
+    runtime.__registerPartial = () => {
+      routeRegistry.add("A", {
+        id: "A.partial",
+        path: "/apps/A/partial",
         component: () => null,
       });
     };
@@ -83,6 +94,8 @@ describe("frontend plugin loader superseded reloads", () => {
     URL.revokeObjectURL = originalRevokeObjectUrl;
     delete (globalThis as typeof globalThis & { __registerRoute?: unknown })
       .__registerRoute;
+    delete (globalThis as typeof globalThis & { __registerPartial?: unknown })
+      .__registerPartial;
   });
 
   it("leaves the plugin uninstalled when the new entry throws on import", async () => {
@@ -220,5 +233,51 @@ describe("frontend plugin loader superseded reloads", () => {
     // Nothing was torn down, so nothing should be withdrawn either.
     expect(routeRegistry.snapshot().map((row) => row.source)).toEqual(["A"]);
     expect(getPluginSdkDeclaration("A")?.version).toBe("1.2.0");
+  });
+
+  it("removes the routes a half-registered build left behind", async () => {
+    // Reviewer repro: the replacement registers one route and then throws. The
+    // old runtime is already gone at that point, but `wasRunning` was true, so
+    // the outer handler skipped cleanup and `/apps/A/partial` outlived the
+    // build that created it. The condition is whether this attempt dropped the
+    // runtime, not whether something was running before it started.
+    let entryFetches = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) {
+        entryFetches += 1;
+        return new Response(
+          entryFetches === 1
+            ? 'globalThis.__registerRoute("A");'
+            : 'globalThis.__registerPartial(); throw new Error("partial boom");',
+          { status: 200 },
+        );
+      }
+      if (url.includes("/frontend_plugin")) return jsonResponse(RECORD);
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    URL.createObjectURL = vi.fn(() => {
+      const body =
+        entryFetches === 1
+          ? 'globalThis.__registerRoute("A");'
+          : 'globalThis.__registerPartial(); throw new Error("partial boom");';
+      blobSeq += 1;
+      return `data:text/javascript,${encodeURIComponent(body)}//${blobSeq}`;
+    });
+
+    await expect(loadAllPlugins()).resolves.toEqual({ loaded: 1, failed: [] });
+    expect(routeRegistry.snapshot().map((row) => row.path)).toEqual([
+      "/apps/A",
+    ]);
+
+    await expect(reloadFrontendPlugin("A")).rejects.toThrow(/partial boom/);
+
+    // Both routes belonged to the forced rebuild; neither may survive it.
+    expect(routeRegistry.snapshot()).toEqual([]);
+    expect(getPluginSdkDeclaration("A")).toBeUndefined();
   });
 });

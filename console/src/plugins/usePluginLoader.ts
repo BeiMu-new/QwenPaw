@@ -8,6 +8,7 @@ import { harnessRegistry, refreshHarnessCatalog } from "./harnesses";
 import { loadHostUiDependencies } from "./hostUiDependencies";
 import {
   clearPluginSdkDeclaration,
+  getPluginSdkDeclaration,
   replacePluginSdkDeclarations,
   setPluginSdkDeclaration,
 } from "./registry/pluginSdk";
@@ -67,6 +68,10 @@ const executedPluginIds = new Set<string>();
 function dropRuntime(pluginId: string): void {
   removePluginRuntime(pluginId);
   executedPluginIds.delete(pluginId);
+  // The declaration describes the build that is running. With the runtime gone
+  // there is nothing left for a capability check to answer for, and a caller
+  // that reloads later installs the declaration of whatever it evaluates.
+  clearPluginSdkDeclaration(pluginId);
 }
 /**
  * The newest catalog snapshot, by plugin ID. Only the newest list request may
@@ -189,23 +194,26 @@ async function fetchCatalog(expectedEpoch?: number): Promise<PluginCatalog> {
       throw new Error(`Failed to list frontend plugins (${response.status})`);
     }
     const plugins: FrontendPluginInfo[] = await response.json();
-    // Theme-role checks need each plugin's declared SDK surface, so keep the
-    // registry in step with the list we just fetched. Only the newest request
-    // may rewrite the registry: list responses can arrive out of order, and an
-    // older one used to clear the declaration a newer list had just installed,
-    // leaving the freshly loaded plugin reporting "declares no SDK".
+    // Only the newest request may rewrite the registry: list responses can
+    // arrive out of order, and an older one used to clear the declaration a
+    // newer list had just installed, leaving the freshly loaded plugin
+    // reporting "declares no SDK".
     const stale = epoch !== loaderEpoch || requestId !== latestCatalogRequest;
     if (!stale) {
+      // A list describes what a plugin *will* be, so it may only seed the
+      // declaration of a plugin that is not running yet. For a running plugin
+      // the declaration must stay tied to the build that is actually live:
+      // adopting the incoming one early made a failed reload answer capability
+      // checks as its replacement. `executePluginScript` installs the new
+      // declaration when the new build is about to be evaluated.
       replacePluginSdkDeclarations(
-        plugins.map((plugin) => ({
-          id: plugin.id,
-          sdkVersion: plugin.sdk_version,
-          sdkCapabilities: plugin.sdk_capabilities,
-        })),
-        // A plugin that is still running keeps its declaration even when this
-        // list happens to omit it: its runtime is alive, and dropping the entry
-        // makes its next overrideTokens call report "declares no SDK" — the
-        // plugin's own manifest was never in question.
+        plugins
+          .filter((plugin) => !executedPluginIds.has(plugin.id))
+          .map((plugin) => ({
+            id: plugin.id,
+            sdkVersion: plugin.sdk_version,
+            sdkCapabilities: plugin.sdk_capabilities,
+          })),
         { keep: [...executedPluginIds] },
       );
       latestRecords.clear();
@@ -308,6 +316,11 @@ async function executePluginScript(
   const entryUrl = resolveUrl(plugin.id, plugin.frontend_entry!);
   const response = await fetch(entryUrl, { headers: authHeaders() });
   if (!response.ok) {
+    // The catalog can swap a plugin's entry while the old one is in flight.
+    // When the newest record points somewhere else, retry with that record
+    // instead of reporting a 404 for a URL nobody should use anymore.
+    const newer = latestRecords.get(plugin.id);
+    if (newer && newer.frontend_entry !== plugin.frontend_entry) return false;
     throw new Error(`HTTP ${response.status} for ${entryUrl}`);
   }
 
@@ -326,14 +339,12 @@ async function executePluginScript(
   }
   if (!canExecute(plugin))
     throw new Error(`Plugin became unavailable before execution: ${plugin.id}`);
-  // The record is still the newest one here, so its declaration belongs to the
-  // script about to be evaluated.
-  if (plugin.sdk_version) {
-    setPluginSdkDeclaration(plugin.id, {
-      version: plugin.sdk_version,
-      capabilities: plugin.sdk_capabilities ?? [],
-    });
-  }
+  // The declaration belongs to the build that is about to run, not to whatever
+  // the newest list advertises. A record with no `sdk_version` clears the old
+  // declaration: a plugin that dropped its SDK block must stop answering
+  // capability checks as if it still declared them. `previous` is put back when
+  // this attempt fails without replacing the runtime.
+  const previous = getPluginSdkDeclaration(plugin.id);
   // `route.add` refuses a duplicate id, so a forced reload has to clear the old
   // registrations before the new entry can register. Failing after this point
   // leaves the plugin uninstalled rather than half-updated: restoring the old
@@ -341,7 +352,21 @@ async function executePluginScript(
   // duplicates, and a snapshot cannot carry `meta` and `caseSensitive` back
   // faithfully. An uninstalled plugin is a state the UI already knows how to
   // show; a plugin with some of its routes back is not.
-  if (options.force) dropRuntime(plugin.id);
+  let runtimeDropped = false;
+  if (options.force) {
+    dropRuntime(plugin.id);
+    runtimeDropped = true;
+  }
+  // Install the declaration after the drop: `dropRuntime` withdraws it along
+  // with the runtime, and the new build needs it before its script runs.
+  if (plugin.sdk_version) {
+    setPluginSdkDeclaration(plugin.id, {
+      version: plugin.sdk_version,
+      capabilities: plugin.sdk_capabilities ?? [],
+    });
+  } else {
+    clearPluginSdkDeclaration(plugin.id);
+  }
   const blobUrl = URL.createObjectURL(
     new Blob([source], { type: "application/javascript" }),
   );
@@ -349,14 +374,17 @@ async function executePluginScript(
     await import(/* @vite-ignore */ blobUrl);
     executedPluginIds.add(plugin.id);
   } catch (error) {
-    // A failed import leaves nothing that could advertise this plugin's SDK —
-    // but the declaration is only ours to take back when this attempt dropped
-    // the runtime first, which only a forced reload does. A non-forced attempt
-    // (an `ensureFrontendPlugin` re-run of a plugin that is already installed)
-    // keeps the running build; withdrawing its declaration would make the next
-    // `overrideTokens` call report "declares no SDK" for a plugin that is very
-    // much still there.
-    if (options.force) clearPluginSdkDeclaration(plugin.id);
+    if (runtimeDropped) {
+      // The old runtime is gone and the new script may have registered part of
+      // itself before throwing. Both that half-built state and its declaration
+      // belong to a build that never finished, so neither may survive.
+      clearPluginSdkDeclaration(plugin.id);
+      dropRuntime(plugin.id);
+    } else if (previous) {
+      // Nothing was torn down, so the running build keeps the declaration it
+      // had. A non-forced re-run of an installed plugin lands here.
+      setPluginSdkDeclaration(plugin.id, previous);
+    }
     throw error;
   } finally {
     URL.revokeObjectURL(blobUrl);
@@ -521,6 +549,18 @@ function loadFrontendPlugin(
           dropRuntime(pluginId);
           if (options.expectedType === "app")
             throw new Error(`PawApp frontend plugin not found: ${pluginId}`);
+          return;
+        }
+        // The retry gets the same usability check the first attempt got: the
+        // newest record can have dropped its `frontend_entry` while this load
+        // was in flight, and handing that to `executePluginScript` requested
+        // `/files/null` against a plugin that was no longer installable.
+        if (!canExecute(settled)) {
+          dropRuntime(pluginId);
+          if (options.expectedType === "app")
+            throw new Error(
+              `PawApp frontend plugin is unavailable: ${pluginId}`,
+            );
           return;
         }
         executed = await executePluginScript(settled, {
