@@ -47,6 +47,7 @@ from .utils.message_request_normalizer import (
 from .utils.image_freezing import MAX_SNAPSHOT_IMAGE_BYTES
 from ..exceptions import ProviderError, ModelFormatterError
 from ..providers import ProviderManager
+from ..providers.capability_baseline import get_provider_max_image_side
 from ..providers.provider import ModelInfo, agent_thinking_level
 from ..providers.hub_managed import (
     PROVIDER_ID,
@@ -2947,6 +2948,23 @@ def _create_formatter_instance(
     # relay_reasoning_content, etc.) from the provider-constructed
     # formatter so they are not silently reset to defaults.
     kwargs: dict[str, Any] = base_formatter.model_dump()
+    # The capability catalog knows what each provider accepts for one image.
+    # Apply it only when the provider did not set the field itself: an
+    # explicit configuration always outranks the catalog, and field identity
+    # (not the value) is what distinguishes the two — a provider that chose
+    # 8192 on purpose must not be overridden just because 8192 is also the
+    # default.
+    catalog_side = get_provider_max_image_side(
+        provider_id,
+        str(getattr(model, "model", "") or ""),
+    )
+    if (
+        catalog_side
+        and hasattr(base_formatter, "max_image_side")
+        and "max_image_side"
+        not in getattr(base_formatter, "model_fields_set", set())
+    ):
+        kwargs["max_image_side"] = catalog_side
     # OpenAI / Gemini wire formats can't carry image bytes inside tool
     # results — promote them into a follow-up user message instead.
     # Anthropic format keeps images in tool_result natively, so no
