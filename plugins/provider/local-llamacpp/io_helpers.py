@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -444,7 +445,7 @@ def process_started_at(pid):
 
 
 def has_stable_process_reference():
-    """Say whether a signal can be bound to one process object on this host.
+    """Say whether this host *offers* a reference bound to a process object.
 
     A bare pid is only a number: between reading the creation time and calling
     ``os.kill`` the number can be reused, and the signal then reaches a process
@@ -452,6 +453,11 @@ def has_stable_process_reference():
     pidfd from ``pidfd_open``; both stay bound to the object they name. Where
     neither exists (macOS, older Linux) adoption is refused rather than
     accepted with a check that cannot cover the gap.
+
+    This only answers whether the API is present. Presence is not success: the
+    kernel can still refuse the call (``ENOSYS`` on an old kernel). Adoption
+    therefore also opens the reference with :func:`open_process_reference` and
+    refuses the record when that fails.
     """
     if os.name == "nt":
         return True
@@ -459,6 +465,38 @@ def has_stable_process_reference():
         signal,
         "pidfd_send_signal",
     )
+
+
+class ProcessReferenceUnavailable(RuntimeError):
+    """The process cannot be addressed by a reference that survives reuse."""
+
+
+def open_process_reference(pid):
+    """Open a pidfd bound to *pid*, or return ``None`` when unavailable.
+
+    A pidfd keeps naming the process it was opened for even after the number is
+    reused, so it is the only safe handle for a signal that is not already
+    holding one. ``None`` means "this host cannot give such a handle" — the
+    caller must not fall back to the bare pid.
+    """
+    opener = getattr(os, "pidfd_open", None)
+    if not callable(opener):
+        return None
+    try:
+        # pylint: disable=not-callable
+        return opener(pid)
+    except OSError:
+        return None
+
+
+def close_process_reference(fd) -> None:
+    """Release a pidfd, ignoring an already-closed descriptor."""
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def server_owns_port(port, pid, host="127.0.0.1"):
@@ -472,10 +510,10 @@ def server_owns_port(port, pid, host="127.0.0.1"):
     a denial: an unverifiable ownership is not the same as a proven mismatch.
 
     The lookup is scoped to the candidate process. Enumerating every socket on
-    the host needs root on macOS, which made adoption always refuse there, and
-    matching on the port alone could credit a different listener: the health
-    probe talks to *host*, so the socket has to be the one serving that address
-    (or a wildcard bind that covers it).
+    the host needs root on macOS, which made adoption always refuse there. The
+    address must match exactly: the probe is fixed to 127.0.0.1 and this plugin
+    only ever binds 127.0.0.1, so an IPv6 or wildcard listener on the same port
+    is a different process answering a different address.
     """
     try:
         import psutil
@@ -494,16 +532,16 @@ def server_owns_port(port, pid, host="127.0.0.1"):
         connections = enumerate_connections(kind="tcp")
     except (psutil.Error, OSError):
         return None
-    wildcard_hosts = {"0.0.0.0", "::", ""}
     for connection in connections:
         if connection.status != psutil.CONN_LISTEN:
             continue
         if not connection.laddr or connection.laddr.port != port:
             continue
-        if connection.laddr.ip in wildcard_hosts:
-            return True
-        if connection.laddr.ip == host:
-            return True
+        if connection.family != socket.AF_INET:
+            continue
+        if connection.laddr.ip != host:
+            continue
+        return True
     return False
 
 
@@ -512,6 +550,7 @@ def stop_server_by_pid(
     graceful_timeout=SERVER_GRACE_SECONDS,
     kill_timeout=SERVER_KILL_SECONDS,
     expected_started_at=None,
+    pidfd=None,
 ):
     """Reap a server this process holds no ``Popen`` for.
 
@@ -524,10 +563,12 @@ def stop_server_by_pid(
     A pid is only a number: once the server exits the number can belong to
     another process, and that process must not receive the second signal. On
     Windows the kill and the wait both go through a handle to one process
-    object, so a recycled pid cannot be addressed. On POSIX the caller passes
-    ``expected_started_at`` and the signals go through a pidfd bound to that
-    process; where no pidfd can be opened the pid is left alone instead of
-    being killed on a check that cannot cover the gap.
+    object, so a recycled pid cannot be addressed. On POSIX the signals go
+    through a pidfd bound to that process — the one the caller opened at
+    adoption, or one opened here. When neither is possible this raises
+    :class:`ProcessReferenceUnavailable` instead of returning successfully:
+    "could not stop it" is not "it is gone", and the caller must keep the
+    record so the next run still knows the server exists.
     """
     if pid <= 0:
         raise ValueError(f"refusing to stop an invalid pid: {pid}")
@@ -536,37 +577,31 @@ def stop_server_by_pid(
         _stop_windows_pid(pid, kill_timeout, expected_started_at)
         return
 
-    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-        # A pidfd is bound to the process object, so the signal cannot reach a
-        # process that inherited the number between the check and the kill.
+    opened_here = False
+    if pidfd is None:
+        pidfd = open_process_reference(pid)
+        opened_here = pidfd is not None
+    if pidfd is not None:
         try:
-            pidfd = os.pidfd_open(pid)
-        except OSError:
-            pidfd = None
-        if pidfd is not None:
-            try:
-                _stop_through_pidfd(
-                    pid,
-                    pidfd,
-                    expected_started_at,
-                    graceful_timeout,
-                    kill_timeout,
-                )
-                return
-            finally:
-                os.close(pidfd)
+            _stop_through_pidfd(
+                pid,
+                pidfd,
+                expected_started_at,
+                graceful_timeout,
+                kill_timeout,
+            )
+            return
+        finally:
+            if opened_here:
+                close_process_reference(pidfd)
 
     if expected_started_at is not None:
-        # No pidfd could be opened, so the only signal left would address a
-        # bare pid — exactly the window this function exists to avoid: the
-        # number can be reused between the check and the kill. Leaving the
-        # process alone is the safe outcome; adoption refuses these platforms
-        # up front, so this path only stays for a pidfd that failed at runtime.
-        logger.warning(
-            "Not stopping pid %s: the process cannot be held by a pidfd",
-            pid,
+        # Without a pidfd the only signal left would address a bare pid —
+        # exactly the window this function exists to avoid: the number can be
+        # reused between the check and the kill.
+        raise ProcessReferenceUnavailable(
+            f"cannot stop pid {pid}: no pidfd is available on this host",
         )
-        return
 
     def wait_gone(timeout):
         deadline = time.monotonic() + timeout

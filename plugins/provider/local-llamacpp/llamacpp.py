@@ -19,9 +19,11 @@ import httpx
 
 from .io_helpers import (
     SERVER_GRACE_SECONDS,
+    close_process_reference,
     create_server_job,
     finish,
     has_stable_process_reference,
+    open_process_reference,
     pid_is_alive,
     process_started_at,
     run_io,
@@ -90,6 +92,12 @@ class LlamaCppBackend(BinaryDownloads):
         # process once its first holder exits, so the shutdown path compares
         # this value before signalling anything.
         self._adopted_started_at: float | None = None
+        # A pidfd opened when the server was adopted. Checking that the API
+        # exists is not enough: the kernel can refuse to open it, and a signal
+        # sent to the bare number afterwards could reach a different process.
+        # Holding the descriptor from adoption makes the signal address the
+        # process that was verified.
+        self._adopted_pidfd: int | None = None
         self._server_transitioning = False
         self._progress = DownloadProgressTracker()
         self._download_controller = ProcessDownloadController(
@@ -590,6 +598,7 @@ class LlamaCppBackend(BinaryDownloads):
             stop_server_by_pid,
             pid,
             expected_started_at=self._adopted_started_at,
+            pidfd=self._adopted_pidfd,
         )
 
     def _adopted_pid_is_still_ours(self, pid: int) -> bool:
@@ -617,11 +626,15 @@ class LlamaCppBackend(BinaryDownloads):
                 )
             elif process is None and self._adopted_pid is not None:
                 if self._adopted_pid_is_still_ours(self._adopted_pid):
+                    # A failure to stop propagates out of the context body, so
+                    # the record is kept for the next run instead of claiming
+                    # the server is gone.
                     stop_server_by_pid(
                         self._adopted_pid,
                         graceful_timeout=SERVER_GRACE_SECONDS,
                         kill_timeout=1.0,
                         expected_started_at=self._adopted_started_at,
+                        pidfd=self._adopted_pidfd,
                     )
                 else:
                     logger.warning(
@@ -1069,8 +1082,25 @@ class LlamaCppBackend(BinaryDownloads):
         if created_at is None:
             return None
 
+        # Presence of the API is not success: the kernel can still refuse the
+        # call. Open the handle now and keep it, so the later stop signals the
+        # process that was verified instead of a number that may be reused.
+        adopted_pidfd = None
+        if os.name != "nt":
+            adopted_pidfd = await run_io(
+                open_process_reference,
+                record["pid"],
+            )
+            if adopted_pidfd is None:
+                logger.warning(
+                    "Not adopting pid %s: no pidfd could be opened for it",
+                    record["pid"],
+                )
+                return None
+
         self._adopted_pid = record["pid"]
         self._adopted_started_at = created_at
+        self._adopted_pidfd = adopted_pidfd
         self._server_port = record["port"]
         self._server_model_name = model_name
         self._server_process = None
@@ -1089,6 +1119,8 @@ class LlamaCppBackend(BinaryDownloads):
             )
             self._adopted_pid = None
             self._adopted_started_at = None
+            close_process_reference(self._adopted_pidfd)
+            self._adopted_pidfd = None
             self._server_port = None
             self._server_model_name = None
             return None
@@ -1218,6 +1250,8 @@ class LlamaCppBackend(BinaryDownloads):
         self._server_model_name = None
         self._adopted_pid = None
         self._adopted_started_at = None
+        close_process_reference(self._adopted_pidfd)
+        self._adopted_pidfd = None
         self._server_transitioning = False
         self._clear_server_record()
 

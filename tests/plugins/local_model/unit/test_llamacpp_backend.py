@@ -2087,6 +2087,18 @@ def _trust_record(
         "has_stable_process_reference",
         lambda: True,
     )
+    # The recorded pid does not exist, so a real pidfd cannot be opened for
+    # it. Stand in a descriptor; closing it is a no-op for the same reason.
+    monkeypatch.setattr(
+        downloader_module,
+        "open_process_reference",
+        lambda _pid: 99,
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "close_process_reference",
+        lambda _fd: None,
+    )
 
 
 def _accept_job(monkeypatch, backend, calls=None):
@@ -3020,12 +3032,14 @@ async def test_a_record_with_only_a_write_time_is_not_adopted(
 
 
 def test_server_owns_port_matches_the_probed_address(monkeypatch) -> None:
-    """The listener has to be the one on 127.0.0.1, not merely on the port.
+    """The listener has to be IPv4 on 127.0.0.1, not merely on the port.
 
-    Host-wide enumeration needed root on macOS; scoping it to the candidate
-    also lets the address be checked, so a wildcard or the probed address is
-    accepted and a different interface is not.
+    The probe is fixed to 127.0.0.1 and this plugin only binds 127.0.0.1, so a
+    wildcard or IPv6 listener on the same port answers a different address and
+    must not be credited as the recorded server.
     """
+    import socket as socket_module
+
     import psutil
 
     class _Process:
@@ -3039,7 +3053,18 @@ def test_server_owns_port_matches_the_probed_address(monkeypatch) -> None:
     rows = [
         SimpleNamespace(
             status=psutil.CONN_LISTEN,
+            family=socket_module.AF_INET,
             laddr=SimpleNamespace(ip="192.168.1.9", port=51000),
+        ),
+        SimpleNamespace(
+            status=psutil.CONN_LISTEN,
+            family=socket_module.AF_INET,
+            laddr=SimpleNamespace(ip="0.0.0.0", port=51000),
+        ),
+        SimpleNamespace(
+            status=psutil.CONN_LISTEN,
+            family=socket_module.AF_INET6,
+            laddr=SimpleNamespace(ip="::", port=51000),
         ),
     ]
     monkeypatch.setattr(psutil, "Process", lambda _pid: _Process(rows))
@@ -3056,17 +3081,10 @@ def test_server_owns_port_matches_the_probed_address(monkeypatch) -> None:
     rows.append(
         SimpleNamespace(
             status=psutil.CONN_LISTEN,
+            family=socket_module.AF_INET,
             laddr=SimpleNamespace(ip="127.0.0.1", port=51000),
         ),
     )
-    assert io_helpers.server_owns_port(51000, 4321) is True
-
-    rows[:] = [
-        SimpleNamespace(
-            status=psutil.CONN_LISTEN,
-            laddr=SimpleNamespace(ip="0.0.0.0", port=51000),
-        ),
-    ]
     assert io_helpers.server_owns_port(51000, 4321) is True
 
 
@@ -3127,10 +3145,11 @@ def test_pidfd_wait_does_not_use_fd_sets(monkeypatch) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="pidfd is POSIX")
 def test_no_bare_pid_signal_without_a_pidfd(monkeypatch) -> None:
-    """Without a pidfd the identity cannot be held across the signal.
+    """Without a pidfd the stop is reported as failed, not as done.
 
-    The check and the kill would be two separate reads of a number that may
-    be reused in between, so an adopted server is left alone instead.
+    The check and the kill would be two separate reads of a number that may be
+    reused in between. Returning normally would let the caller clear the
+    record while the old server keeps running, so this raises instead.
     """
 
     def no_pidfd(_pid):
@@ -3149,10 +3168,111 @@ def test_no_bare_pid_signal_without_a_pidfd(monkeypatch) -> None:
         lambda pid, sig: killed.append((pid, sig)),
     )
 
-    stop_server_by_pid(
-        4321,
-        kill_timeout=1.0,
-        expected_started_at=1_000_000.0,
-    )
+    with pytest.raises(io_helpers.ProcessReferenceUnavailable):
+        stop_server_by_pid(
+            4321,
+            kill_timeout=1.0,
+            expected_started_at=1_000_000.0,
+        )
 
     assert killed == [], "a bare pid must not be signalled without a pidfd"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="pidfd is POSIX")
+async def test_adoption_is_refused_when_the_pidfd_cannot_be_opened(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Having the API is not the same as being allowed to use it.
+
+    ``pidfd_open`` can be present and still fail (ENOSYS on an old kernel).
+    Without the descriptor the later stop has no safe way to address the
+    process, so the record is not adopted and a fresh server is started.
+    """
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    # Isolate the pidfd: the job would accept the pid, so a refusal here can
+    # only come from the missing descriptor.
+    _accept_job(monkeypatch, backend)
+    # The capability check still says yes; the open itself is what fails.
+    monkeypatch.setattr(
+        downloader_module,
+        "open_process_reference",
+        lambda _pid: None,
+    )
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
+    )
+
+    spawned = []
+
+    async def create(**_kwargs):
+        spawned.append(True)
+        return _FakeServerProcess()
+
+    async def ready(**_kwargs):
+        return True
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+    monkeypatch.setattr(backend, "server_ready", ready)
+    monkeypatch.setattr(backend, "_resolve_server_port", lambda _port: 51001)
+
+    result = await backend.setup_server(model, "A")
+
+    assert result.port == 51001
+    assert backend._adopted_pid is None
+    assert backend._adopted_pidfd is None
+    assert spawned, "the server still has to start, just not by adoption"
+
+
+async def test_a_failed_stop_keeps_the_adopted_record(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A stop that cannot run must not look like a stopped server.
+
+    The shutdown context clears the memory state and the record after the body
+    returns. If the stop raised, that body must not return: the next run still
+    needs the record to know the old server exists, otherwise a second copy
+    starts beside it and memory doubles.
+    """
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    backend._server_process = None
+    backend._adopted_pid = 4321
+    backend._adopted_started_at = _RECORD_STARTED_AT_EPOCH
+    backend._adopted_pidfd = 99
+    backend._server_port = 51000
+    backend._server_model_name = "A"
+
+    def cannot_stop(*_args, **_kwargs):
+        raise io_helpers.ProcessReferenceUnavailable(
+            "cannot stop pid 4321: no pidfd is available on this host",
+        )
+
+    monkeypatch.setattr(downloader_module, "stop_server_by_pid", cannot_stop)
+
+    with pytest.raises(io_helpers.ProcessReferenceUnavailable):
+        await backend.shutdown_server()
+
+    assert backend._adopted_pid == 4321
+    assert backend._server_port == 51000
+    assert backend.server_record_path.exists()
