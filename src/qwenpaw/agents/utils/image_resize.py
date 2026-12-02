@@ -303,6 +303,31 @@ def tile_image_bytes(
             width, height = oriented.size
             long_side, short_side = max(width, height), min(width, height)
             vertical = height >= width
+            if vertical and width > max_side:
+                # Cutting only the long side leaves every tile as wide as the
+                # source, which can exceed the provider's side limit on its
+                # own: a 2000x9000 image at 1568 produced 2000x1568 tiles.
+                # Narrow the source to the limit first, then cut.
+                scaled = oriented.resize(
+                    (max_side, max(1, round(height * max_side / width))),
+                    Image.LANCZOS,
+                )
+                oriented.close()
+                created = scaled
+                oriented = scaled
+                width, height = oriented.size
+                long_side, short_side = max(width, height), min(width, height)
+                # Narrowing removed height, so the number of cuts changes and
+                # has to be re-checked against the tile cap.
+                overlap = max(1, int(max_side * _TILE_OVERLAP_RATIO))
+                step = max_side - overlap
+                count = (
+                    1 + math.ceil((long_side - max_side) / step)
+                    if long_side > max_side
+                    else 1
+                )
+                if step <= 0 or count < 2 or count > _TILE_MAX_COUNT:
+                    return None
             target = (
                 media_type
                 if media_type in _RESCALABLE_MEDIA_TYPES
@@ -416,6 +441,33 @@ def _tile_source(
     )
 
 
+def _encoded_long_side(data: bytes) -> int | None:
+    """Longest side of an encoded image, read from its header."""
+    try:
+        with Image.open(BytesIO(data)) as image:
+            return max(image.size)
+    except (OSError, ValueError, UnidentifiedImageError):
+        return None
+
+
+def _record_tile_sides(
+    tiles: list[tuple[bytes, str]],
+    observed_sides: list[int] | None,
+) -> None:
+    """Record what each tile actually looks like on the wire.
+
+    Without this the request looks like it carried no re-encodable image
+    (the tiling branch returns before the single-image path runs), and a
+    provider that rejects the sizes skips the shrink retry as pointless.
+    """
+    if observed_sides is None:
+        return
+    for data, _media_type in tiles:
+        side = _encoded_long_side(data)
+        if side is not None:
+            observed_sides.append(side)
+
+
 def _rescale_block(
     block: Any,
     *,
@@ -446,6 +498,7 @@ def _rescale_block(
             max_total_bytes=max_total_bytes,
         )
         if tiles is not None:
+            _record_tile_sides(tiles, observed_sides)
             group = f"qwenpaw-tile:{id(block)}"
             base_id = block.get("id")
             return [
@@ -491,6 +544,7 @@ def _rescale_block(
             max_total_bytes=max_total_bytes,
         )
         if tiles is not None:
+            _record_tile_sides(tiles, observed_sides)
             group = f"qwenpaw-tile:{id(block)}"
             base_id = getattr(block, "id", None)
             return [

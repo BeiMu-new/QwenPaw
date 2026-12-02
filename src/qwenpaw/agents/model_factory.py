@@ -726,13 +726,18 @@ async def _normalize_messages_for_formatter(
     # per-request media budget. Without passing it here the tiling pass would
     # produce tiles the formatter then drops from the front, sending the
     # second half of the page and losing the first.
-    max_total_bytes = int(
+    configured_total = int(
         getattr(
             formatter_instance,
             "max_total_bytes",
             MAX_TOTAL_INLINE_MEDIA_BYTES,
         ),
     )
+    # The formatter disables the budget with 0 and checks ``<= 0`` itself.
+    # Passing that 0 down made the tiling pass read it as a literal zero-byte
+    # budget — the first tile never fit, tiling was refused, and the image
+    # fell back to one scaled copy, losing the readability it was cut for.
+    max_total_bytes = configured_total if configured_total > 0 else None
     observed_sides: list[int] = []
     normalized_msgs = await normalize_messages_for_model_request_async(
         msgs,

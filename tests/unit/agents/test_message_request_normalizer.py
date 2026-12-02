@@ -27,6 +27,7 @@ from qwenpaw.agents.utils.message_request_normalizer import (
     _strip_media_blocks_in_place,
     mark_media_omitted_after_overflow,
     normalize_messages_for_model_request,
+    normalize_messages_for_model_request_async,
 )
 from qwenpaw.constant import (
     MEDIA_UNSUPPORTED_PLACEHOLDER,
@@ -1080,3 +1081,80 @@ def test_fully_stripped_block_still_uses_placeholder():
 
     assert stripped == 1
     assert msg.content[0].output == MEDIA_UNSUPPORTED_PLACEHOLDER
+
+
+def test_historical_omission_keeps_user_prose_that_looks_like_a_status_line():
+    """Only a tool result carries the success line; a user sentence is prose.
+
+    The cleanup matched any text starting with ``Image loaded``, including a
+    top-level user message. With that message's media omitted, the user's
+    instruction was deleted along with the media and the model saw only the
+    placeholder and "continue".
+    """
+    msg = Msg(
+        name="user",
+        role="user",
+        content=[
+            DataBlock(
+                id="photo",
+                source=URLSource(
+                    url="file:///tmp/photo.png",
+                    media_type="image/png",
+                ),
+            ),
+            TextBlock(
+                text="Image loaded slowly yesterday. Compare the timings.",
+            ),
+        ],
+        metadata={"qwenpaw_omitted_media_ids": ["photo"]},
+    )
+
+    _omit_rejected_media([msg])
+
+    texts = [
+        block.text for block in msg.content if isinstance(block, TextBlock)
+    ]
+    assert "Image loaded slowly yesterday. Compare the timings." in texts
+    assert any(text.startswith("[image/png omitted") for text in texts)
+
+
+async def test_historical_omission_keeps_the_user_sentence_end_to_end():
+    """The request the model sees still contains the user's own words.
+
+    The cleanup only removes the ``Image loaded`` line a tool produced; a
+    user sentence that happens to start with those words is prose and has to
+    survive the omission byte for byte.
+    """
+    sentence = "Image loaded slowly yesterday. Compare the timings."
+    msg = Msg(
+        name="user",
+        role="user",
+        content=[
+            DataBlock(
+                id="photo",
+                source=URLSource(
+                    url="file:///tmp/photo.png",
+                    media_type="image/png",
+                ),
+            ),
+            TextBlock(text=sentence),
+        ],
+        metadata={"qwenpaw_omitted_media_ids": ["photo"]},
+    )
+
+    normalized = await normalize_messages_for_model_request_async(
+        [msg],
+        supports_multimodal=True,
+        target_family="openai",
+        max_bytes=10**9,
+        max_side=1568,
+        max_total_bytes=None,
+    )
+
+    texts = [
+        block.text
+        for block in normalized[0].content
+        if isinstance(block, TextBlock)
+    ]
+    assert sentence in texts
+    assert any(text.startswith("[image/png omitted") for text in texts)

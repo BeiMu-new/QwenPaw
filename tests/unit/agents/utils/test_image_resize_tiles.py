@@ -393,3 +393,57 @@ def test_dict_tiles_also_derive_their_ids() -> None:
     assert [tile["id"] for tile in tiles] == [
         f"dict-block:tile:{index}" for index in range(3)
     ]
+
+
+def test_every_tile_fits_the_side_limit_on_both_axes() -> None:
+    """Cutting only the long side kept every tile as wide as the source.
+
+    A 2000x9000 image at a 1568 px limit produced 2000x1568 tiles: the source
+    itself was over the limit on its short side, so each tile was still over
+    it. The existing 2540-wide case did not catch this because 2540 < 2576.
+    """
+    raw = _png(2000, 9000)
+
+    tiles = tile_image_bytes(
+        raw,
+        "image/png",
+        max_side=1568,
+        max_bytes=10**9,
+    )
+
+    assert tiles is not None
+    assert len(tiles) > 1
+    for data, _media_type in tiles:
+        width, height = _size_of(data)
+        assert max(width, height) <= 1568, (width, height)
+
+
+def test_tiles_report_the_sizes_that_reach_the_wire() -> None:
+    """A tiled request must still look like it carried a shrinkable image.
+
+    The tiling branch returned before the single-image pass wrote
+    ``observed_sides``, so the formatter recorded zero resizable images and
+    a provider that refused the sizes skipped the shrink retry entirely.
+    """
+    raw = _png(600, 4000)
+    source = DataBlock(
+        id="source-block",
+        source=Base64Source(
+            data=base64.b64encode(raw).decode("ascii"),
+            media_type="image/png",
+        ),
+    )
+    msg = Msg(name="user", role="user", content=[source])
+    observed: list[int] = []
+
+    downscale_oversized_images(
+        [msg],
+        max_side=1568,
+        max_bytes=10**9,
+        observed_sides=observed,
+    )
+
+    assert len(msg.content) > 1
+    assert len(observed) == len(msg.content)
+    assert all(side > 0 for side in observed)
+    assert all(side <= 1568 for side in observed)

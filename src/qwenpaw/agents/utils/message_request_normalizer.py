@@ -252,6 +252,12 @@ def _omit_rejected_media(msgs: list[Msg]) -> None:
                     replaced_media = True
             if not replaced_media:
                 continue
+            if blocks is msg.content:
+                # This list is the message itself: a user's own sentence may
+                # start with the same words ("Image loaded slowly yesterday.
+                # Compare the timings."). The success line is produced inside
+                # a tool result, so only the nested lists are cleaned.
+                continue
             # The success line beside the media still says the model received
             # a file this request does not carry. Drop it together with the
             # media it announces: leaving it is the misreading #8629 reports
