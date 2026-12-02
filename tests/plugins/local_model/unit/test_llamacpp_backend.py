@@ -3276,3 +3276,99 @@ async def test_a_failed_stop_keeps_the_adopted_record(
     assert backend._adopted_pid == 4321
     assert backend._server_port == 51000
     assert backend.server_record_path.exists()
+
+
+async def test_a_second_start_reuses_the_adopted_server(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Starting the same model twice must not adopt the same server twice.
+
+    An adopted server has no Popen, so the reuse branch skipped it and the
+    second start went through adoption again: another pidfd was opened and
+    the one held for the first start was overwritten, leaking a descriptor
+    per start. Reuse the live, matching adoption instead.
+    """
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    _accept_job(monkeypatch, backend)
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
+    )
+    calls = []
+    original = backend._try_adopt_recorded_server
+
+    async def counting(**kwargs):
+        calls.append(kwargs)
+        return await original(**kwargs)
+
+    monkeypatch.setattr(backend, "_try_adopt_recorded_server", counting)
+
+    first = await backend.setup_server(model, "A")
+    second = await backend.setup_server(model, "A")
+
+    assert first.port == 51000
+    assert second.port == 51000
+    assert len(calls) == 1, "the second start re-probed the record"
+    assert backend._adopted_pid == 4321
+
+
+@pytest.mark.skipif(os.name == "nt", reason="pidfd is POSIX")
+async def test_a_second_start_opens_only_one_pidfd(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Two starts, one descriptor: the held one is reused, not replaced."""
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    _accept_job(monkeypatch, backend)
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
+    )
+    opened = []
+
+    def open_fd(pid):
+        opened.append(pid)
+        return 90 + len(opened)
+
+    monkeypatch.setattr(
+        downloader_module,
+        "open_process_reference",
+        open_fd,
+    )
+
+    await backend.setup_server(model, "A")
+    await backend.setup_server(model, "A")
+
+    assert opened == [4321], "a descriptor was opened for a reused server"
+    assert backend._adopted_pidfd == 91

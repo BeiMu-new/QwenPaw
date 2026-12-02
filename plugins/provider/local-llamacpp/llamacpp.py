@@ -315,6 +315,28 @@ class LlamaCppBackend(BinaryDownloads):
                     self._server_model_name,
                     self._server_process.poll(),
                 )
+        elif (
+            model_name == self._server_model_name
+            and self._adopted_pid is not None
+            and (port is None or port == self._server_port)
+            and self._adopted_server_is_alive()
+        ):
+            # The adopted server has no Popen, so the branch above never saw
+            # it: a second start for the same model went through adoption
+            # again, opened another pidfd and overwrote the held one, leaking
+            # a descriptor per start. Reuse it while it is still the process
+            # this backend adopted.
+            logger.info(
+                "Requested model %s is already served on port %s by the "
+                "adopted pid %s",
+                model_name,
+                self._server_port,
+                self._adopted_pid,
+            )
+            return LlamaCppServerSetupResult(
+                port=self._server_port,
+                model_info=model_info,
+            )
         adopted = await self._try_adopt_recorded_server(
             model_name=model_name,
             model_info=model_info,
@@ -343,6 +365,11 @@ class LlamaCppBackend(BinaryDownloads):
             if before_restart is not None:
                 before_restart(running_pid)
             await self.shutdown_server()
+
+        # Nothing is serving now. Drop any adopted identity (and its pidfd)
+        # left behind by a server that exited on its own, so the new start
+        # does not carry a stale handle into the record it writes.
+        self._forget_adopted_server()
 
         self._server_transitioning = True
         try:
@@ -1098,6 +1125,7 @@ class LlamaCppBackend(BinaryDownloads):
                 )
                 return None
 
+        self._forget_adopted_server()
         self._adopted_pid = record["pid"]
         self._adopted_started_at = created_at
         self._adopted_pidfd = adopted_pidfd
@@ -1248,12 +1276,16 @@ class LlamaCppBackend(BinaryDownloads):
         self._server_log_task = None
         self._server_port = None
         self._server_model_name = None
+        self._forget_adopted_server()
+        self._server_transitioning = False
+        self._clear_server_record()
+
+    def _forget_adopted_server(self) -> None:
+        """Drop the adopted identity and the descriptor held for it."""
         self._adopted_pid = None
         self._adopted_started_at = None
         close_process_reference(self._adopted_pidfd)
         self._adopted_pidfd = None
-        self._server_transitioning = False
-        self._clear_server_record()
 
     def _shutdown_server_at_exit(self) -> None:
         with suppress(Exception):
