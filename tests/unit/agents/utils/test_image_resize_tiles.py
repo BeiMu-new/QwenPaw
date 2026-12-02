@@ -203,6 +203,65 @@ def test_a_tile_group_over_the_request_budget_is_not_cut() -> None:
     )
 
 
+def test_two_tall_images_keep_each_group_whole() -> None:
+    """Two tiled groups must each stay whole when the total is one byte over.
+
+    The budget was measured once, before any replacement, so the second tall
+    image was cut against the first image's original size rather than the
+    tiles it became. Both groups passed the pre-check, the total went over,
+    and the formatter dropped the first group's first tile — the page then
+    arrived with two of three tiles.
+    """
+    first = _tall_page(600, 4000, rule=40)
+    second = _tall_page(600, 4001, rule=41)
+    tiles_a = tile_image_bytes(first, "image/png", max_side=1568, max_bytes=0)
+    tiles_b = tile_image_bytes(second, "image/png", max_side=1568, max_bytes=0)
+    assert tiles_a is not None
+    assert tiles_b is not None
+    total = sum(len(payload) for payload, _ in tiles_a) + sum(
+        len(payload) for payload, _ in tiles_b
+    )
+
+    msg = Msg(
+        name="user",
+        role="user",
+        content=[
+            DataBlock(
+                source=Base64Source(
+                    data=base64.b64encode(first).decode("ascii"),
+                    media_type="image/png",
+                ),
+            ),
+            DataBlock(
+                source=Base64Source(
+                    data=base64.b64encode(second).decode("ascii"),
+                    media_type="image/png",
+                ),
+            ),
+        ],
+    )
+
+    downscale_oversized_images(
+        [msg],
+        max_side=1568,
+        max_bytes=0,
+        max_total_bytes=total - 1,
+    )
+
+    # Each page is either its full set of three tiles or one whole image.
+    # A page arriving as two of three tiles is the bug this guards.
+    widths = [
+        _size_of(base64.b64decode(block.source.data))[0]
+        for block in msg.content
+    ]
+    tiled = [width for width in widths if width == 600]
+    singles = [width for width in widths if width != 600]
+    assert len(tiled) % 3 == 0, f"a tile group lost a piece: {widths}"
+    assert len(singles) in (0, 1)
+    assert len(msg.content) == len(tiled) + len(singles)
+    assert len(msg.content) == 4
+
+
 def test_another_image_on_the_request_never_splits_the_group() -> None:
     """A later image must not cost the group its head.
 

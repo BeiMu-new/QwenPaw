@@ -547,36 +547,42 @@ def _sum_media_sizes(value: Any) -> int:
     return total
 
 
+def _replacement_media_bytes(blocks: list[Any]) -> int:
+    """Media bytes one replacement block list will carry."""
+    return sum(_block_media_size(block) for block in blocks)
+
+
 def _rescale_value(
     value: Any,
     *,
     max_bytes: int,
     max_side: int,
     max_total_bytes: int | None = None,
-    request_media_total: int = 0,
+    remaining: list[int] | None = None,
     observed_sides: list[int] | None = None,
 ) -> int:
     """Recursively rescale base64 images in messages and tool results.
 
     Counts source images, not emitted blocks: one screenshot cut into three
     tiles is still one image on the request's ledger.
+
+    ``remaining`` holds the media budget left after everything already
+    rescaled, in a one-element list so recursive calls share it. It is
+    updated on every replacement: a second tall image has to be cut against
+    what the first one actually became, not against the source image it
+    replaced.
     """
     if isinstance(value, list):
         total = 0
         index = 0
         while index < len(value):
             item = value[index]
+            own = _block_media_size(item)
             group_budget = max_total_bytes
-            if max_total_bytes is not None and request_media_total:
+            if max_total_bytes is not None and remaining is not None:
                 # Cut against the room this image has after the rest of the
-                # request, not the whole budget: another image on the same
-                # request would otherwise push the group over it and the
-                # formatter would drop its oldest tiles.
-                own = _block_media_size(item)
-                group_budget = max(
-                    0,
-                    max_total_bytes - (request_media_total - own),
-                )
+                # request, including the tiles an earlier image became.
+                group_budget = max(0, remaining[0] + own)
             replacement = _rescale_block(
                 item,
                 max_bytes=max_bytes,
@@ -590,11 +596,13 @@ def _rescale_value(
                     max_bytes=max_bytes,
                     max_side=max_side,
                     max_total_bytes=max_total_bytes,
-                    request_media_total=request_media_total,
+                    remaining=remaining,
                     observed_sides=observed_sides,
                 )
                 index += 1
             else:
+                if remaining is not None:
+                    remaining[0] -= _replacement_media_bytes(replacement) - own
                 value[index : index + 1] = replacement
                 total += 1
                 index += len(replacement)
@@ -607,7 +615,7 @@ def _rescale_value(
                 max_bytes=max_bytes,
                 max_side=max_side,
                 max_total_bytes=max_total_bytes,
-                request_media_total=request_media_total,
+                remaining=remaining,
                 observed_sides=observed_sides,
             )
             for key in ("content", "output")
@@ -622,7 +630,7 @@ def _rescale_value(
                 max_bytes=max_bytes,
                 max_side=max_side,
                 max_total_bytes=max_total_bytes,
-                request_media_total=request_media_total,
+                remaining=remaining,
                 observed_sides=observed_sides,
             )
     return total
@@ -647,14 +655,15 @@ def downscale_oversized_images(
     including the ones that already fit, so a caller that has to choose a
     smaller rendition afterwards knows what the provider was looking at.
     """
+    remaining = None
+    if max_total_bytes is not None:
+        remaining = [max_total_bytes - _sum_media_sizes(msgs)]
     return _rescale_value(
         msgs,
         max_bytes=max_bytes,
         max_side=max_side,
         max_total_bytes=max_total_bytes,
-        request_media_total=(
-            _sum_media_sizes(msgs) if max_total_bytes is not None else 0
-        ),
+        remaining=remaining,
         observed_sides=observed_sides,
     )
 
