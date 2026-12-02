@@ -14,6 +14,7 @@ import time
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+import ctypes
 from unittest import mock
 from typing import Any, cast
 
@@ -2466,6 +2467,36 @@ def test_stopping_an_absent_pid_is_a_no_op() -> None:
     liveness check returns first.
     """
     stop_server_by_pid(2**31 - 1, kill_timeout=0.2)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="handle path is Windows-only")
+def test_windows_stop_skips_a_handle_from_another_process(
+    monkeypatch,
+) -> None:
+    """A handle opened after a pid reuse must not be terminated.
+
+    Simulates the window the review describes: ``OpenProcess`` succeeds, but
+    the process the handle names started at a different time than the record.
+    The creation time is read from the handle itself, so a mismatch is caught
+    before anything is signalled.
+    """
+    kernel = mock.MagicMock()
+    kernel.OpenProcess.return_value = 123
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel)
+    monkeypatch.setattr(
+        io_helpers,
+        "_windows_creation_time",
+        lambda *_a, **_k: 1_000_000.0,
+    )
+
+    stop_server_by_pid(
+        4321,
+        kill_timeout=1.0,
+        expected_started_at=1_000_000.0 + 86400.0,
+    )
+
+    kernel.TerminateProcess.assert_not_called()
+    kernel.CloseHandle.assert_called_once_with(123)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="handle path is Windows-only")

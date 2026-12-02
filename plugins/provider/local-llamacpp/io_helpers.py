@@ -459,8 +459,26 @@ def stop_server_by_pid(
         raise ValueError(f"refusing to stop an invalid pid: {pid}")
 
     if os.name == "nt":
-        _stop_windows_pid(pid, kill_timeout)
+        _stop_windows_pid(pid, kill_timeout, expected_started_at)
         return
+
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        # A pidfd is bound to the process object, so the signal cannot reach a
+        # process that inherited the number between the check and the kill.
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:
+            pidfd = None
+        if pidfd is not None:
+            try:
+                _stop_through_pidfd(
+                    pidfd,
+                    graceful_timeout,
+                    kill_timeout,
+                )
+                return
+            finally:
+                os.close(pidfd)
 
     def still_ours():
         if expected_started_at is None:
@@ -493,7 +511,24 @@ def stop_server_by_pid(
     raise RuntimeError("llama.cpp did not exit")
 
 
-def _stop_windows_pid(pid, timeout):
+def _stop_through_pidfd(pidfd, graceful_timeout, kill_timeout):
+    """Signal and wait through a pidfd, which names one process object."""
+    import select
+
+    for sig, timeout in (
+        (signal.SIGTERM, graceful_timeout),
+        (signal.SIGKILL, kill_timeout),
+    ):
+        try:
+            signal.pidfd_send_signal(pidfd, sig)
+        except ProcessLookupError:
+            return
+        if select.select([pidfd], [], [], timeout)[0]:
+            return
+    raise RuntimeError("llama.cpp did not exit")
+
+
+def _stop_windows_pid(pid, timeout, expected_started_at=None):
     """Terminate and wait for *pid* through a handle to the process object.
 
     ``taskkill /PID`` resolves the number again at signal time, so a pid
@@ -502,12 +537,18 @@ def _stop_windows_pid(pid, timeout):
     instead: the handle stays bound to it after it exits,
     ``WaitForSingleObject`` returns immediately then, and ``TerminateProcess``
     on a dead process does nothing.
+
+    Opening the handle is itself a race: the number can be reused after the
+    caller's check and before ``OpenProcess``. ``GetProcessTimes`` reads the
+    creation time from the handle, so a handle that belongs to a different
+    process object is recognised and left alone.
     """
     import ctypes
     from ctypes import wintypes
 
     process_terminate = 0x0001
     synchronize = 0x00100000
+    process_query_limited_information = 0x1000
     wait_object_0 = 0
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = [
@@ -522,9 +563,17 @@ def _stop_windows_pid(pid, timeout):
     kernel32.WaitForSingleObject.restype = wintypes.DWORD
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
 
     handle = kernel32.OpenProcess(
-        process_terminate | synchronize,
+        process_terminate | synchronize | process_query_limited_information,
         False,
         pid,
     )
@@ -533,6 +582,12 @@ def _stop_windows_pid(pid, timeout):
         # the process the caller verified, so nothing is signalled.
         return
     try:
+        if expected_started_at is not None:
+            created_at = _windows_creation_time(kernel32, handle)
+            if created_at is None or (
+                abs(created_at - expected_started_at) > 1.0
+            ):
+                return
         kernel32.TerminateProcess(handle, 1)
         if (
             kernel32.WaitForSingleObject(handle, int(timeout * 1000))
@@ -542,6 +597,28 @@ def _stop_windows_pid(pid, timeout):
         raise RuntimeError("llama.cpp did not exit")
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _windows_creation_time(kernel32, handle):
+    """Creation time, in epoch seconds, of the process *handle* names."""
+    import ctypes
+    from ctypes import wintypes
+
+    created = wintypes.FILETIME()
+    exited = wintypes.FILETIME()
+    kernel = wintypes.FILETIME()
+    user = wintypes.FILETIME()
+    if not kernel32.GetProcessTimes(
+        handle,
+        ctypes.byref(created),
+        ctypes.byref(exited),
+        ctypes.byref(kernel),
+        ctypes.byref(user),
+    ):
+        return None
+    ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+    # FILETIME counts 100 ns intervals since 1601-01-01; epoch is 1970-01-01.
+    return ticks / 10_000_000 - 11_644_473_600
 
 
 def stop_download(
