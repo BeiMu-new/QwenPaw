@@ -26,7 +26,11 @@ from llamacpp.download_manager import (
     DownloadTaskResult,
     DownloadTaskStatus,
 )
-from llamacpp.io_helpers import create_server_job, process_options
+from llamacpp.io_helpers import (
+    create_server_job,
+    process_options,
+    stop_server_by_pid,
+)
 from llamacpp.llamacpp import LlamaCppBackend
 from llamacpp.model_types import LocalModelInfo as ModelInfo
 
@@ -2454,6 +2458,34 @@ async def test_an_unverifiable_port_owner_is_not_trusted(
     assert backend._adopted_pid is None
 
 
+def test_stopping_an_absent_pid_is_a_no_op() -> None:
+    """A pid that no longer exists must not be signalled.
+
+    On Windows this exercises the handle path: ``OpenProcess`` fails and the
+    function returns without calling ``TerminateProcess``. On POSIX the
+    liveness check returns first.
+    """
+    stop_server_by_pid(2**31 - 1, kill_timeout=0.2)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="handle path is Windows-only")
+def test_windows_stop_terminates_the_process_it_opened() -> None:
+    """The handle path must end the process it opened, not a bare pid."""
+    proc = subprocess.Popen(
+        ["cmd", "/c", "ping", "-n", "30", "127.0.0.1"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        stop_server_by_pid(proc.pid, kill_timeout=5)
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 async def test_shutdown_leaves_a_recycled_pid_alone(
     monkeypatch,
     tmp_path,
@@ -2478,6 +2510,53 @@ async def test_shutdown_leaves_a_recycled_pid_alone(
     await backend.shutdown_server()
 
     assert stopped == [], "a recycled pid must not be terminated"
+    assert backend._adopted_pid is None
+
+
+async def test_a_record_without_any_time_is_not_adopted(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Neither creation time nor start time means the pid cannot be judged."""
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    record = __import__("json").loads(
+        backend.server_record_path.read_text(encoding="utf-8"),
+    )
+    record.pop("started_at", None)
+    record.pop("process_created_at", None)
+    backend.server_record_path.write_text(
+        __import__("json").dumps(record),
+        encoding="utf-8",
+    )
+    _trust_record(monkeypatch)
+
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
+    )
+
+    async def create(**_kwargs):
+        raise RuntimeError("start the right server instead")
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+
+    with pytest.raises(RuntimeError):
+        await backend.setup_server(model, "A")
+
     assert backend._adopted_pid is None
 
 

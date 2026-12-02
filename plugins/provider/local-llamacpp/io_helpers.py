@@ -438,6 +438,7 @@ def stop_server_by_pid(
     pid,
     graceful_timeout=SERVER_GRACE_SECONDS,
     kill_timeout=SERVER_KILL_SECONDS,
+    expected_started_at=None,
 ):
     """Reap a server this process holds no ``Popen`` for.
 
@@ -446,9 +447,28 @@ def stop_server_by_pid(
     is deliberate — the record cannot prove the process still leads the group it
     was started in, and signalling a recycled group id could reach unrelated
     processes.
+
+    A pid is only a number: once the server exits the number can belong to
+    another process, and that process must not receive the second signal. On
+    Windows the kill and the wait both go through a handle to one process
+    object, so a recycled pid cannot be addressed. On POSIX the caller passes
+    ``expected_started_at`` and the creation time is compared before each
+    signal.
     """
     if pid <= 0:
         raise ValueError(f"refusing to stop an invalid pid: {pid}")
+
+    if os.name == "nt":
+        _stop_windows_pid(pid, kill_timeout)
+        return
+
+    def still_ours():
+        if expected_started_at is None:
+            return True
+        current = process_started_at(pid)
+        return current is not None and (
+            abs(current - expected_started_at) <= 1.0
+        )
 
     def wait_gone(timeout):
         deadline = time.monotonic() + timeout
@@ -460,25 +480,68 @@ def stop_server_by_pid(
 
     for sig, timeout in (
         (signal.SIGTERM, graceful_timeout),
-        (signal.SIGKILL if os.name != "nt" else None, kill_timeout),
+        (signal.SIGKILL, kill_timeout),
     ):
-        if not pid_is_alive(pid):
+        if not pid_is_alive(pid) or not still_ours():
             return
-        if os.name != "nt":
-            try:
-                os.kill(pid, sig)
-            except ProcessLookupError:
-                return
-        else:
-            subprocess.run(  # noqa: S603,S607 - fixed argv, no shell
-                ["taskkill", "/PID", str(pid), "/F"],
-                capture_output=True,
-                check=False,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return
         if wait_gone(timeout):
             return
     raise RuntimeError("llama.cpp did not exit")
+
+
+def _stop_windows_pid(pid, timeout):
+    """Terminate and wait for *pid* through a handle to the process object.
+
+    ``taskkill /PID`` resolves the number again at signal time, so a pid
+    recycled between the caller's identity check and the kill receives the
+    signal. ``OpenProcess`` gives a handle to one specific process object
+    instead: the handle stays bound to it after it exits,
+    ``WaitForSingleObject`` returns immediately then, and ``TerminateProcess``
+    on a dead process does nothing.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    process_terminate = 0x0001
+    synchronize = 0x00100000
+    wait_object_0 = 0
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(
+        process_terminate | synchronize,
+        False,
+        pid,
+    )
+    if not handle:
+        # Already exited, or access denied. Either way there is no handle to
+        # the process the caller verified, so nothing is signalled.
+        return
+    try:
+        kernel32.TerminateProcess(handle, 1)
+        if (
+            kernel32.WaitForSingleObject(handle, int(timeout * 1000))
+            == wait_object_0
+        ):
+            return
+        raise RuntimeError("llama.cpp did not exit")
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def stop_download(

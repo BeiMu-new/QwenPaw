@@ -587,7 +587,11 @@ class LlamaCppBackend(BinaryDownloads):
                 pid,
             )
             return
-        await run_io(stop_server_by_pid, pid)
+        await run_io(
+            stop_server_by_pid,
+            pid,
+            expected_started_at=self._adopted_started_at,
+        )
 
     def _adopted_pid_is_still_ours(self, pid: int) -> bool:
         """Say whether *pid* is still the process this backend adopted."""
@@ -618,6 +622,7 @@ class LlamaCppBackend(BinaryDownloads):
                         self._adopted_pid,
                         graceful_timeout=SERVER_GRACE_SECONDS,
                         kill_timeout=1.0,
+                        expected_started_at=self._adopted_started_at,
                     )
                 else:
                     logger.warning(
@@ -990,20 +995,23 @@ class LlamaCppBackend(BinaryDownloads):
         else:
             # Records written before the creation time was stored only carry
             # the time the file was written, which trails the real start by
-            # however long the server took to load.
+            # however long the server took to load. A record with neither
+            # time cannot tell a reused pid from the server it describes, so
+            # it is not trusted rather than accepted without a comparison.
             recorded_at = record.get("started_at")
-            if recorded_at:
-                try:
-                    recorded_epoch = datetime.fromisoformat(
-                        recorded_at
-                    ).timestamp()
-                except ValueError:
-                    return None
-                if (
-                    abs(created_at - recorded_epoch)
-                    > self._PID_START_TOLERANCE_SECONDS
-                ):
-                    return None
+            if not recorded_at:
+                return None
+            try:
+                recorded_epoch = datetime.fromisoformat(
+                    recorded_at
+                ).timestamp()
+            except ValueError:
+                return None
+            if (
+                abs(created_at - recorded_epoch)
+                > self._PID_START_TOLERANCE_SECONDS
+            ):
+                return None
 
         # The port must belong to the recorded process, not merely to *some*
         # server that happens to answer with the same model name.
