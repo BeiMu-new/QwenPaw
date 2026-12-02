@@ -48,6 +48,11 @@ _TILE_MAX_COUNT = 8
 # Consecutive tiles overlap by this fraction of a tile's length, so a line of
 # text is never cut in half without one tile showing it whole.
 _TILE_OVERLAP_RATIO = 0.05
+# EXIF orientation (tag 0x0112). Values 5-8 transpose the displayed image, so
+# the stored width and height describe a different shape than the one the
+# model sees. Tiling has to decide and cut against the displayed shape.
+_EXIF_ORIENTATION = 0x0112
+_SWAPPED_ORIENTATIONS = (5, 6, 7, 8)
 
 
 def _encode(
@@ -269,6 +274,15 @@ def tile_image_bytes(
             if getattr(opened, "n_frames", 1) > 1:
                 return None
             width, height = opened.size
+            # EXIF orientation decides which side is displayed as height: a
+            # JPEG stored 2000x9000 with orientation 6 shows as 9000x2000.
+            # Deciding on the stored size tiled a landscape panorama and left
+            # tiles 2000 px wide, while the model received the rotated image.
+            if (
+                opened.getexif().get(_EXIF_ORIENTATION)
+                in _SWAPPED_ORIENTATIONS
+            ):
+                width, height = height, width
             long_side, short_side = max(width, height), min(width, height)
             if short_side <= 0 or long_side <= 0:
                 return None
@@ -302,6 +316,22 @@ def tile_image_bytes(
             created = oriented
             width, height = oriented.size
             long_side, short_side = max(width, height), min(width, height)
+            # The pixels win over the tag. If the two disagree — a tag that
+            # does not match the stored frame — the decision is re-made on
+            # what will actually be cut instead of on the tag's claim.
+            if height <= width * _TILE_ASPECT_RATIO:
+                return None
+            if short_side * (max_side / long_side) >= _TILE_MIN_SHORT_SIDE:
+                return None
+            overlap = max(1, int(max_side * _TILE_OVERLAP_RATIO))
+            step = max_side - overlap
+            count = (
+                1 + math.ceil((long_side - max_side) / step)
+                if long_side > max_side
+                else 1
+            )
+            if step <= 0 or count < 2 or count > _TILE_MAX_COUNT:
+                return None
             vertical = height >= width
             if vertical and width > max_side:
                 # Cutting only the long side leaves every tile as wide as the

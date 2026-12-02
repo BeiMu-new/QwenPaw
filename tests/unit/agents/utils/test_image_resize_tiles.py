@@ -447,3 +447,78 @@ def test_tiles_report_the_sizes_that_reach_the_wire() -> None:
     assert len(observed) == len(msg.content)
     assert all(side > 0 for side in observed)
     assert all(side <= 1568 for side in observed)
+
+
+def _jpeg_with_orientation(size: tuple[int, int], orientation: int) -> bytes:
+    """A JPEG carrying an EXIF orientation tag, as a phone camera writes."""
+    image = Image.new("RGB", size, (255, 255, 255))
+    for y in range(0, size[1], 40):
+        for x in range(0, size[0], 4):
+            image.putpixel((x, y), (0, 0, 0))
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", exif=exif)
+    image.close()
+    return buffer.getvalue()
+
+
+def test_a_stored_tall_image_displayed_wide_is_not_tiled() -> None:
+    """EXIF orientation swaps the axes; the model receives the rotated image.
+
+    Stored 2000x9000 with orientation 6 displays as 9000x2000 — a landscape
+    panorama. The decision used the stored shape, cut six tiles, and every
+    tile was still 2000 px wide. It has to take the downscale path instead.
+    """
+    raw = _jpeg_with_orientation((2000, 9000), 6)
+
+    tiles = tile_image_bytes(
+        raw,
+        "image/jpeg",
+        max_side=1568,
+        max_bytes=10**9,
+    )
+
+    assert tiles is None
+    msg = Msg(
+        name="user",
+        role="user",
+        content=[
+            DataBlock(
+                id="photo",
+                source=Base64Source(
+                    data=base64.b64encode(raw).decode("ascii"),
+                    media_type="image/jpeg",
+                ),
+            ),
+        ],
+    )
+    downscale_oversized_images(
+        [msg],
+        max_side=1568,
+        max_bytes=10**9,
+    )
+    carried = base64.b64decode(msg.content[0].source.data)
+    assert max(_size_of(carried)) <= 1568
+
+
+def test_a_stored_wide_image_displayed_tall_is_tiled() -> None:
+    """The opposite direction must still be cut, and every tile must fit.
+
+    Stored 9000x2000 with orientation 6 displays as 2000x9000, which is the
+    tiling case. Deciding on the stored shape refused it.
+    """
+    raw = _jpeg_with_orientation((9000, 2000), 6)
+
+    tiles = tile_image_bytes(
+        raw,
+        "image/jpeg",
+        max_side=1568,
+        max_bytes=10**9,
+    )
+
+    assert tiles is not None
+    assert len(tiles) >= 2
+    for data, _media_type in tiles:
+        width, height = _size_of(data)
+        assert max(width, height) <= 1568, (width, height)
