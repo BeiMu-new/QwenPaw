@@ -673,9 +673,12 @@ Available devices:
     assert await downloader.list_devices() == []
     assert calls == [[str(downloader.executable), "--list-devices"]]
 
-    base_stderr = base_stderr + """
+    base_stderr = (
+        base_stderr
+        + """
   MTL0: Apple M1 Pro (10922 MiB, 10922 MiB free)
   BLAS: Accelerate (0 MiB, 0 MiB free)"""
+    )
 
     assert await downloader.list_devices() == [
         "MTL0: Apple M1 Pro (10922 MiB, 10922 MiB free)",
@@ -2085,6 +2088,16 @@ def _accept_job(monkeypatch, backend, calls=None):
     monkeypatch.setattr(backend._server_job, "assign_pid", assign)
 
 
+def _assignment_recorder(calls: list[int]):
+    """A job-bind stand-in that records each call and reports success."""
+
+    def assign(*_args):
+        calls.append(1)
+        return 1
+
+    return assign
+
+
 async def test_setup_adopts_a_recorded_server_instead_of_spawning(
     monkeypatch,
     tmp_path,
@@ -2480,6 +2493,33 @@ def test_stopping_an_absent_pid_is_a_no_op() -> None:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="job is Windows-only")
+def test_windows_job_refuses_a_half_second_reuse(monkeypatch) -> None:
+    """Two processes half a second apart are not the same process."""
+    kernel = mock.MagicMock()
+    kernel.OpenProcess.return_value = 123
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel)
+    monkeypatch.setattr(
+        io_helpers,
+        "_windows_creation_time",
+        lambda *_a, **_k: 1_000_000.5,
+    )
+    assigned: list[int] = []
+    monkeypatch.setattr(
+        io_helpers,
+        "_KERNEL32",
+        mock.MagicMock(
+            AssignProcessToJobObject=_assignment_recorder(assigned),
+        ),
+    )
+
+    job = io_helpers.ServerJob()
+    bound = job.assign_pid(4321, expected_started_at=1_000_000.0)
+
+    assert bound is False
+    assert assigned == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job is Windows-only")
 def test_windows_job_skips_a_handle_from_another_process(
     monkeypatch,
 ) -> None:
@@ -2502,7 +2542,7 @@ def test_windows_job_skips_a_handle_from_another_process(
         io_helpers,
         "_KERNEL32",
         mock.MagicMock(
-            AssignProcessToJobObject=lambda *_a: assigned.append(1) or 1,
+            AssignProcessToJobObject=_assignment_recorder(assigned),
         ),
     )
 
@@ -2594,6 +2634,36 @@ def test_windows_stop_terminates_the_process_it_opened() -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+async def test_shutdown_leaves_a_pid_reused_half_a_second_later_alone(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A half-second reuse must not pass as the same process.
+
+    The identity window is the clock's resolution, not a second: two
+    different processes started 0.5 s apart used to compare equal.
+    """
+    backend = _build_downloader(monkeypatch)
+    backend._adopted_pid = 4321
+    backend._adopted_started_at = _RECORD_STARTED_AT_EPOCH
+    backend._server_port = 51000
+    stopped: list[int] = []
+
+    monkeypatch.setattr(
+        downloader_module,
+        "stop_server_by_pid",
+        lambda pid, **_kwargs: stopped.append(pid),
+    )
+    _trust_record(
+        monkeypatch,
+        created_at=_RECORD_STARTED_AT_EPOCH + 0.5,
+    )
+
+    await backend.shutdown_server()
+
+    assert stopped == [], "a half-second reuse must not be stopped"
 
 
 async def test_shutdown_leaves_a_recycled_pid_alone(

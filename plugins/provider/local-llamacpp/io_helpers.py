@@ -71,6 +71,13 @@ DOWNLOAD_PROCESS_WAIT_SECONDS = 2.0
 DOWNLOAD_MONITOR_WAIT_SECONDS = 2.0
 SERVER_GRACE_SECONDS = 5.0
 SERVER_KILL_SECONDS = 3.0
+
+# Two reads of one process's creation time differ only by the clock's
+# resolution (100 ns on Windows, one tick on Linux), so a tight window still
+# admits the same process while refusing a pid that was reused within the
+# second. A loose window is not an identity check: two different processes
+# started 0.5 s apart would compare equal.
+_PID_IDENTITY_SECONDS = 0.05
 DOWNLOAD_CLOSE_SECONDS = (
     2 * DOWNLOAD_PROCESS_WAIT_SECONDS + DOWNLOAD_MONITOR_WAIT_SECONDS
 )
@@ -216,7 +223,8 @@ class ServerJob:
             if expected_started_at is not None:
                 created_at = _windows_creation_time(kernel32, handle)
                 if created_at is None or (
-                    abs(created_at - expected_started_at) > 1.0
+                    abs(created_at - expected_started_at)
+                    > _PID_IDENTITY_SECONDS
                 ):
                     logger.warning(
                         "Not binding pid %s to its job: it is no longer the "
@@ -517,7 +525,7 @@ def stop_server_by_pid(
             return True
         current = process_started_at(pid)
         return current is not None and (
-            abs(current - expected_started_at) <= 1.0
+            abs(current - expected_started_at) <= _PID_IDENTITY_SECONDS
         )
 
     def wait_gone(timeout):
@@ -561,7 +569,9 @@ def _stop_through_pidfd(
 
     if expected_started_at is not None:
         current = process_started_at(pid)
-        if current is None or abs(current - expected_started_at) > 1.0:
+        if current is None or (
+            abs(current - expected_started_at) > _PID_IDENTITY_SECONDS
+        ):
             return
 
     for sig, timeout in (
@@ -634,7 +644,7 @@ def _stop_windows_pid(pid, timeout, expected_started_at=None):
         if expected_started_at is not None:
             created_at = _windows_creation_time(kernel32, handle)
             if created_at is None or (
-                abs(created_at - expected_started_at) > 1.0
+                abs(created_at - expected_started_at) > _PID_IDENTITY_SECONDS
             ):
                 return
         kernel32.TerminateProcess(handle, 1)

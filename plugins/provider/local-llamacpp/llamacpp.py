@@ -67,9 +67,11 @@ class LlamaCppBackend(BinaryDownloads):
     # before the pid is treated as a different process. The record is written
     # after the server reports ready, and loading a model can take minutes.
     _PID_START_TOLERANCE_SECONDS = 300.0
-    # Two reads of the same process's creation time agree exactly; this only
-    # absorbs rounding when comparing against a recorded value.
-    _PID_START_IDENTITY_SECONDS = 1.0
+    # Two reads of one process's creation time agree to within the clock's
+    # resolution, so this only absorbs rounding. A wider window would not be
+    # an identity check: a pid reused by a process started half a second later
+    # would compare equal.
+    _PID_START_IDENTITY_SECONDS = 0.05
 
     def __init__(self, *, data_dir: Path):
         self.os_name = self._resolve_os_name()
@@ -1003,7 +1005,7 @@ class LlamaCppBackend(BinaryDownloads):
                 return None
             try:
                 recorded_epoch = datetime.fromisoformat(
-                    recorded_at
+                    recorded_at,
                 ).timestamp()
             except ValueError:
                 return None
