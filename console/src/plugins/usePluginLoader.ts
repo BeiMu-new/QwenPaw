@@ -122,32 +122,59 @@ let latestCatalogRequestInFlight: {
 } | null = null;
 
 /**
+ * The request id of the snapshot that most recently became the reference in
+ * `latestRecords`. A request that resolves with HTTP 200 but was superseded
+ * wrote nothing, and a list that a later request has already replaced is not
+ * the final word either: callers compare request ids, not a count that any
+ * accepted snapshot can advance.
+ */
+let acceptedCatalogRequestId = 0;
+
+/**
+ * How long one wait in `whenCatalogSettled` may take. A list request that never
+ * comes back must not hold the reload open forever: the load gives up, reports
+ * that nothing newer settled, and keeps the running build. The next plugin
+ * change event retries with a fresh list.
+ */
+const CATALOG_WAIT_TIMEOUT_MS = 2000;
+
+/**
  * Wait until no newer list request is outstanding.
  *
- * Returns true when an in-flight request finished successfully, so
- * `latestRecords` holds a snapshot at least as new as the one that superseded
- * us. Returns false when a request failed or the chain kept being superseded:
- * `latestRecords` is then whatever last succeeded, which can be older than the
- * caller's own record. Callers must keep their own record in that case rather
- * than trading a known record for an older one.
+ * Returns true only when the newest accepted snapshot is newer than
+ * `sinceRequestId` *and* nothing newer is still outstanding. A list that
+ * landed while another request was already pending is not the reference: that
+ * later request can still fail, and the records the early list wrote would
+ * then describe a state nobody confirmed. Treating it as settled is how a
+ * plugin still running got removed.
  */
-async function whenCatalogSettled(): Promise<boolean> {
-  let sawNewerSuccess = false;
+async function whenCatalogSettled(sinceRequestId: number): Promise<boolean> {
   let pending = latestCatalogRequestInFlight;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (!pending) return sawNewerSuccess;
-    try {
-      await pending.promise;
-    } catch {
-      // The request that superseded us failed. Its records never landed, so
-      // anything in `latestRecords` predates the caller's own record.
-      return false;
-    }
-    sawNewerSuccess = true;
-    if (latestCatalogRequestInFlight === pending) return true;
+    if (!pending) break;
+    const current = pending;
+    const timedOut = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(true), CATALOG_WAIT_TIMEOUT_MS);
+      current.promise.then(
+        () => {
+          clearTimeout(timer);
+          resolve(false);
+        },
+        () => {
+          clearTimeout(timer);
+          // The request that superseded us failed. Its records never landed.
+          resolve(false);
+        },
+      );
+    });
+    if (timedOut) break;
+    if (latestCatalogRequestInFlight === current) break;
     pending = latestCatalogRequestInFlight;
   }
-  return sawNewerSuccess;
+  return (
+    acceptedCatalogRequestId > sinceRequestId &&
+    acceptedCatalogRequestId === latestCatalogRequest
+  );
 }
 
 function watchChanges(): void {
@@ -195,6 +222,12 @@ export interface PluginCatalog {
    * newer list, so executing these would overwrite that declaration.
    */
   stale: boolean;
+  /**
+   * The id this request was issued with. Callers wait for the *settled* list by
+   * comparing against it; a request id is what distinguishes "a newer list was
+   * accepted" from "some list landed before my newer one, which then failed".
+   */
+  requestId: number;
 }
 
 /**
@@ -209,7 +242,7 @@ async function fetchCatalog(expectedEpoch?: number): Promise<PluginCatalog> {
   // it would supersede the current caller's own list and make that list look
   // stale. Only a reset produces this, and only a test performs one.
   if (expectedEpoch !== undefined && expectedEpoch !== epoch) {
-    return { plugins: [], stale: true };
+    return { plugins: [], stale: true, requestId: latestCatalogRequest };
   }
   const requestId = latestCatalogRequest + 1;
   latestCatalogRequest = requestId;
@@ -254,8 +287,10 @@ async function fetchCatalog(expectedEpoch?: number): Promise<PluginCatalog> {
       for (const plugin of plugins) {
         latestRecords.set(plugin.id, plugin);
       }
+      // The snapshot is now the reference every later load compares against.
+      acceptedCatalogRequestId = requestId;
     }
-    return { plugins, stale };
+    return { plugins, stale, requestId };
   })();
   latestCatalogRequestInFlight = { requestId, promise };
   return promise;
@@ -553,22 +588,32 @@ function loadFrontendPlugin(
     // supersede whatever some other reload is waiting on, which is exactly how
     // concurrent reloads kept cancelling each other.
     let plugin = catalog.plugins.find((item) => item.id === pluginId);
+    // Whether the record in hand comes from a snapshot that became the
+    // reference. Only such a record may decide that a plugin is gone.
+    let snapshotAccepted = !catalog.stale;
     if (catalog.stale) {
-      if (await whenCatalogSettled()) {
-        plugin = latestRecords.get(pluginId);
-      } else if (!plugin) {
-        // The list that would say whether this plugin still exists never
-        // landed. "Missing from a stale answer" is not "uninstalled", so leave
-        // the runtime alone and let the caller retry.
+      snapshotAccepted = await whenCatalogSettled(catalog.requestId);
+      if (!snapshotAccepted) {
+        // No accepted snapshot newer than this load exists. A stale answer
+        // that omitted the plugin never proved it was uninstalled, and an
+        // HTTP 200 that was superseded never became the reference either.
         throw new PluginLoadSuperseded(
           `Plugin catalog was superseded before loading: ${pluginId}`,
         );
       }
+      plugin = latestRecords.get(pluginId);
     }
     if (!plugin?.frontend_entry) {
+      // Only an accepted snapshot can say the plugin is gone. Reaching here
+      // with an unaccepted record would delete a runtime nobody confirmed was
+      // removed, so the running build is kept and the caller retries.
+      if (!snapshotAccepted) {
+        throw new PluginLoadSuperseded(
+          `Plugin catalog was superseded before loading: ${pluginId}`,
+        );
+      }
       // Neither the newest accepted catalog nor the record in hand can start
       // this plugin: it is gone, disabled, or built without a frontend entry.
-      // A stale answer that merely omits a plugin is handled just above.
       dropRuntime(pluginId);
       if (options.expectedType === "app") {
         throw new Error(`PawApp frontend plugin not found: ${pluginId}`);
@@ -597,7 +642,7 @@ function loadFrontendPlugin(
       if (!canExecute(plugin)) {
         // Same rule for "disabled" as for "missing": a superseded record must
         // not tear down a plugin the newest catalog still lists as runnable.
-        if (!isCurrentDefinition(plugin)) {
+        if (!isCurrentDefinition(plugin) || !snapshotAccepted) {
           throw new PluginLoadSuperseded(
             `Plugin catalog was superseded before loading: ${pluginId}`,
           );
@@ -618,7 +663,7 @@ function loadFrontendPlugin(
         // than leave the older build live. If the newer list never landed, the
         // record in hand is still the newest one that arrived, and running it
         // again would only be refused again.
-        if (!(await whenCatalogSettled())) {
+        if (!(await whenCatalogSettled(catalog.requestId))) {
           throw new PluginLoadSuperseded(
             `Plugin load was superseded before its script ran: ${pluginId}`,
           );
