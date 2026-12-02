@@ -3372,3 +3372,62 @@ async def test_a_second_start_opens_only_one_pidfd(
 
     assert opened == [4321], "a descriptor was opened for a reused server"
     assert backend._adopted_pidfd == 91
+
+
+@pytest.mark.skipif(os.name == "nt", reason="pidfd is POSIX")
+async def test_cancelling_the_wait_does_not_lose_the_pidfd(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A cancelled open must not leave the descriptor unowned.
+
+    ``run_io`` waits for its worker even after the awaiting task is cancelled,
+    then raises. The worker has already opened the descriptor by then, and the
+    caller never receives it, so it leaks. Opening inline and assigning on the
+    next line puts it into the backend before any await can cancel.
+    """
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    _accept_job(monkeypatch, backend)
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
+    )
+    opened = []
+
+    def open_fd(pid):
+        opened.append(pid)
+        return 90
+
+    monkeypatch.setattr(downloader_module, "open_process_reference", open_fd)
+
+    original_run_io = downloader_module.run_io
+
+    async def cancelling_run_io(func, *args, **kwargs):
+        if func is open_fd:
+            # This is what cancellation does to run_io: the worker finished,
+            # the await raises, and the result is dropped.
+            raise asyncio.CancelledError()
+        return await original_run_io(func, *args, **kwargs)
+
+    monkeypatch.setattr(downloader_module, "run_io", cancelling_run_io)
+
+    result = await backend.setup_server(model, "A")
+
+    assert result.port == 51000
+    assert opened == [4321]
+    assert backend._adopted_pidfd == 90

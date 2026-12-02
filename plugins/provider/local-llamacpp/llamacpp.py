@@ -1112,12 +1112,16 @@ class LlamaCppBackend(BinaryDownloads):
         # Presence of the API is not success: the kernel can still refuse the
         # call. Open the handle now and keep it, so the later stop signals the
         # process that was verified instead of a number that may be reused.
+        #
+        # This is a short syscall and is deliberately *not* run through
+        # ``run_io``: when the awaiting task is cancelled while ``run_io``
+        # waits for its worker, the worker still returns the descriptor but
+        # the await already raised, so nobody owns it and it leaks. Opening
+        # inline and assigning on the next synchronous line puts the descriptor
+        # into the backend before any further await can cancel.
         adopted_pidfd = None
         if os.name != "nt":
-            adopted_pidfd = await run_io(
-                open_process_reference,
-                record["pid"],
-            )
+            adopted_pidfd = open_process_reference(record["pid"])
             if adopted_pidfd is None:
                 logger.warning(
                     "Not adopting pid %s: no pidfd could be opened for it",
