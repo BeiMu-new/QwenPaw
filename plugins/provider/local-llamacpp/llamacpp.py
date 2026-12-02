@@ -21,6 +21,7 @@ from .io_helpers import (
     SERVER_GRACE_SECONDS,
     create_server_job,
     finish,
+    has_stable_process_reference,
     pid_is_alive,
     process_started_at,
     run_io,
@@ -63,10 +64,6 @@ class LlamaCppBackend(BinaryDownloads):
     """
 
     _MIN_MACOS_VERSION = (13, 3)
-    # How far the recorded start time may differ from the process creation time
-    # before the pid is treated as a different process. The record is written
-    # after the server reports ready, and loading a model can take minutes.
-    _PID_START_TOLERANCE_SECONDS = 300.0
     # Two reads of one process's creation time agree to within the clock's
     # resolution, so this only absorbs rounding. A wider window would not be
     # an identity check: a pid reused by a process started half a second later
@@ -988,32 +985,18 @@ class LlamaCppBackend(BinaryDownloads):
             # the server this record describes.
             return None
         recorded_created_at = record.get("process_created_at")
-        if isinstance(recorded_created_at, (int, float)):
-            if (
-                abs(created_at - recorded_created_at)
-                > self._PID_START_IDENTITY_SECONDS
-            ):
-                return None
-        else:
+        if not isinstance(recorded_created_at, (int, float)):
             # Records written before the creation time was stored only carry
             # the time the file was written, which trails the real start by
-            # however long the server took to load. A record with neither
-            # time cannot tell a reused pid from the server it describes, so
-            # it is not trusted rather than accepted without a comparison.
-            recorded_at = record.get("started_at")
-            if not recorded_at:
-                return None
-            try:
-                recorded_epoch = datetime.fromisoformat(
-                    recorded_at,
-                ).timestamp()
-            except ValueError:
-                return None
-            if (
-                abs(created_at - recorded_epoch)
-                > self._PID_START_TOLERANCE_SECONDS
-            ):
-                return None
+            # however long the server took to load. That number cannot tell a
+            # reused pid from the server it describes, so such a record is not
+            # adoption evidence at all.
+            return None
+        if (
+            abs(created_at - recorded_created_at)
+            > self._PID_START_IDENTITY_SECONDS
+        ):
+            return None
 
         # The port must belong to the recorded process, not merely to *some*
         # server that happens to answer with the same model name.
@@ -1062,9 +1045,20 @@ class LlamaCppBackend(BinaryDownloads):
         Nothing else stops a second copy from being started on a fresh port:
         each one holds several gigabytes, so a few restarts end with the machine
         out of commit and the next load dying quietly.
+
+        Adoption is only offered where a signal can be bound to the process
+        object itself (a Windows handle or a Linux pidfd). A bare pid cannot be
+        signalled safely after a check: the number can be reused in between,
+        and this backend is the one that later stops the server it adopted.
         """
         record = self._read_server_record()
         if record is None:
+            return None
+        if not has_stable_process_reference():
+            logger.info(
+                "Not adopting the recorded llama.cpp server: this platform "
+                "cannot bind a signal to the process it names",
+            )
             return None
         if requested_port is not None and requested_port != record["port"]:
             return None
@@ -1113,19 +1107,32 @@ class LlamaCppBackend(BinaryDownloads):
         self,
         timeout: float = 120.0,
     ) -> bool:
-        """Check if the llama.cpp server is ready."""
-        if not self._server_process or self._server_port is None:
+        """Check if the llama.cpp server is ready.
+
+        An adopted server has no ``Popen`` — it was started by an earlier run
+        and is held by its pid. Judging readiness from ``_server_process``
+        alone made the management endpoint answer ``available=false`` with
+        "process was not created" for a server it had just listed as running.
+        """
+        if self._server_port is None or (
+            self._server_process is None and self._adopted_pid is None
+        ):
             raise RuntimeError("llama.cpp server process was not created")
 
         health_url = f"http://127.0.0.1:{self._server_port}/health"
         deadline = asyncio.get_running_loop().time() + timeout
         async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
             while asyncio.get_running_loop().time() < deadline:
-                if self._server_process.poll() is not None:
+                if self._server_process is not None:
+                    if self._server_process.poll() is not None:
+                        raise RuntimeError(
+                            self._server_exit_message(
+                                self._server_process.returncode,
+                            ),
+                        )
+                elif not self._adopted_server_is_alive():
                     raise RuntimeError(
-                        self._server_exit_message(
-                            self._server_process.returncode,
-                        ),
+                        "Adopted llama.cpp server exited before it became ready",
                     )
                 try:
                     response = await client.get(health_url)
@@ -1147,6 +1154,13 @@ class LlamaCppBackend(BinaryDownloads):
 
                 await asyncio.sleep(1)
         raise RuntimeError("Timed out waiting for llama.cpp server to start")
+
+    def _adopted_server_is_alive(self) -> bool:
+        """Say whether the adopted server is still the process it was."""
+        pid = self._adopted_pid
+        if pid is None or not pid_is_alive(pid):
+            return False
+        return self._adopted_pid_is_still_ours(pid)
 
     async def _drain_server_logs(self) -> None:
         if not self._server_process or not self._server_process.stdout:

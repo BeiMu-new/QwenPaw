@@ -443,33 +443,68 @@ def process_started_at(pid):
         return None
 
 
-def server_owns_port(port, pid):
-    """Say whether *pid* is the process listening on *port*.
+def has_stable_process_reference():
+    """Say whether a signal can be bound to one process object on this host.
+
+    A bare pid is only a number: between reading the creation time and calling
+    ``os.kill`` the number can be reused, and the signal then reaches a process
+    nobody verified. Windows gets a handle from ``OpenProcess`` and Linux a
+    pidfd from ``pidfd_open``; both stay bound to the object they name. Where
+    neither exists (macOS, older Linux) adoption is refused rather than
+    accepted with a check that cannot cover the gap.
+    """
+    if os.name == "nt":
+        return True
+    return hasattr(os, "pidfd_open") and hasattr(
+        signal,
+        "pidfd_send_signal",
+    )
+
+
+def server_owns_port(port, pid, host="127.0.0.1"):
+    """Say whether *pid* is the process listening on *port* at *host*.
 
     ``True`` — the listening socket belongs to *pid*.
-    ``False`` — something else holds the port; the record describes a server
-    that is no longer the one answering there.
+    ``False`` — the process holds no socket for that address; the record
+    describes a server that is no longer the one answering there.
     ``None`` — the answer cannot be established here (psutil absent, or the OS
-    refuses to enumerate sockets). Callers must not read that as a denial:
-    an unverifiable ownership is not the same as a proven mismatch.
+    refuses to enumerate this process's sockets). Callers must not read that as
+    a denial: an unverifiable ownership is not the same as a proven mismatch.
+
+    The lookup is scoped to the candidate process. Enumerating every socket on
+    the host needs root on macOS, which made adoption always refuse there, and
+    matching on the port alone could credit a different listener: the health
+    probe talks to *host*, so the socket has to be the one serving that address
+    (or a wildcard bind that covers it).
     """
     try:
         import psutil
     except ImportError:
         return None
     try:
-        listeners = [
-            connection.pid
-            for connection in psutil.net_connections(kind="tcp")
-            if connection.status == psutil.CONN_LISTEN
-            and connection.laddr
-            and connection.laddr.port == port
-        ]
+        process = psutil.Process(pid)
+        enumerate_connections = (
+            getattr(
+                process,
+                "net_connections",
+                None,
+            )
+            or process.connections
+        )
+        connections = enumerate_connections(kind="tcp")
     except (psutil.Error, OSError):
         return None
-    if not listeners:
-        return False
-    return pid in listeners
+    wildcard_hosts = {"0.0.0.0", "::", ""}
+    for connection in connections:
+        if connection.status != psutil.CONN_LISTEN:
+            continue
+        if not connection.laddr or connection.laddr.port != port:
+            continue
+        if connection.laddr.ip in wildcard_hosts:
+            return True
+        if connection.laddr.ip == host:
+            return True
+    return False
 
 
 def stop_server_by_pid(
@@ -490,8 +525,9 @@ def stop_server_by_pid(
     another process, and that process must not receive the second signal. On
     Windows the kill and the wait both go through a handle to one process
     object, so a recycled pid cannot be addressed. On POSIX the caller passes
-    ``expected_started_at`` and the creation time is compared before each
-    signal.
+    ``expected_started_at`` and the signals go through a pidfd bound to that
+    process; where no pidfd can be opened the pid is left alone instead of
+    being killed on a check that cannot cover the gap.
     """
     if pid <= 0:
         raise ValueError(f"refusing to stop an invalid pid: {pid}")
@@ -520,13 +556,17 @@ def stop_server_by_pid(
             finally:
                 os.close(pidfd)
 
-    def still_ours():
-        if expected_started_at is None:
-            return True
-        current = process_started_at(pid)
-        return current is not None and (
-            abs(current - expected_started_at) <= _PID_IDENTITY_SECONDS
+    if expected_started_at is not None:
+        # No pidfd could be opened, so the only signal left would address a
+        # bare pid — exactly the window this function exists to avoid: the
+        # number can be reused between the check and the kill. Leaving the
+        # process alone is the safe outcome; adoption refuses these platforms
+        # up front, so this path only stays for a pidfd that failed at runtime.
+        logger.warning(
+            "Not stopping pid %s: the process cannot be held by a pidfd",
+            pid,
         )
+        return
 
     def wait_gone(timeout):
         deadline = time.monotonic() + timeout
@@ -540,7 +580,7 @@ def stop_server_by_pid(
         (signal.SIGTERM, graceful_timeout),
         (signal.SIGKILL, kill_timeout),
     ):
-        if not pid_is_alive(pid) or not still_ours():
+        if not pid_is_alive(pid):
             return
         try:
             os.kill(pid, sig)
@@ -582,7 +622,13 @@ def _stop_through_pidfd(
             signal.pidfd_send_signal(pidfd, sig)
         except ProcessLookupError:
             return
-        if select.select([pidfd], [], [], timeout)[0]:
+        # ``select`` refuses descriptors at or above ``FD_SETSIZE`` (1024 on
+        # Linux): a pidfd numbered that high raised ``ValueError`` inside the
+        # graceful phase and the forced exit never ran. ``poll`` has no such
+        # limit and a 0 timeout would block forever, hence the minimum of 1.
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        if poller.poll(max(1, int(timeout * 1000))):
             return
     raise RuntimeError("llama.cpp did not exit")
 
