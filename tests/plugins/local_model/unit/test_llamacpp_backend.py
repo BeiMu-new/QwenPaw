@@ -15,6 +15,7 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 import ctypes
+import signal
 from unittest import mock
 from typing import Any, cast
 
@@ -2073,6 +2074,17 @@ def _trust_record(
     )
 
 
+def _accept_job(monkeypatch, backend, calls=None):
+    """Make the job binding succeed, recording what it was asked to bind."""
+
+    def assign(pid, expected_started_at=None):
+        if calls is not None:
+            calls.append((pid, expected_started_at))
+        return True
+
+    monkeypatch.setattr(backend._server_job, "assign_pid", assign)
+
+
 async def test_setup_adopts_a_recorded_server_instead_of_spawning(
     monkeypatch,
     tmp_path,
@@ -2092,6 +2104,7 @@ async def test_setup_adopts_a_recorded_server_instead_of_spawning(
     )
     _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
     _trust_record(monkeypatch)
+    _accept_job(monkeypatch, backend)
 
     monkeypatch.setattr(
         backend,
@@ -2264,16 +2277,13 @@ async def test_adopted_server_joins_the_job(monkeypatch, tmp_path) -> None:
         lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
     )
 
-    bound: list[int] = []
-    monkeypatch.setattr(
-        backend._server_job,
-        "assign_pid",
-        bound.append,
-    )
+    bound: list[tuple[int, float | None]] = []
+    _accept_job(monkeypatch, backend, bound)
 
     await backend.setup_server(model, "A")
 
-    assert bound == [4321], "the adopted pid has to join the job"
+    # The binding is asked to verify the same start time the probe verified.
+    assert bound == [(4321, _RECORD_STARTED_AT_EPOCH)]
 
 
 async def test_a_reused_pid_is_never_adopted_or_stopped(
@@ -2309,8 +2319,8 @@ async def test_a_reused_pid_is_never_adopted_or_stopped(
         lambda **_kwargs: _FakeProbeClient(model_ids=["A"]),
     )
 
-    bound: list[int] = []
-    monkeypatch.setattr(backend._server_job, "assign_pid", bound.append)
+    bound: list[tuple[int, float | None]] = []
+    _accept_job(monkeypatch, backend, bound)
     stopped: list[int] = []
     monkeypatch.setattr(
         downloader_module,
@@ -2467,6 +2477,75 @@ def test_stopping_an_absent_pid_is_a_no_op() -> None:
     liveness check returns first.
     """
     stop_server_by_pid(2**31 - 1, kill_timeout=0.2)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job is Windows-only")
+def test_windows_job_skips_a_handle_from_another_process(
+    monkeypatch,
+) -> None:
+    """A pid reused before OpenProcess must not join the job.
+
+    Binding an unrelated process would be worse than not adopting it: closing
+    the job later terminates that process even though the stop path correctly
+    skipped it.
+    """
+    kernel = mock.MagicMock()
+    kernel.OpenProcess.return_value = 123
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel)
+    monkeypatch.setattr(
+        io_helpers,
+        "_windows_creation_time",
+        lambda *_a, **_k: 1_000_000.0,
+    )
+    assigned: list[int] = []
+    monkeypatch.setattr(
+        io_helpers,
+        "_KERNEL32",
+        mock.MagicMock(
+            AssignProcessToJobObject=lambda *_a: assigned.append(1) or 1,
+        ),
+    )
+
+    job = io_helpers.ServerJob()
+    bound = job.assign_pid(
+        4321,
+        expected_started_at=1_000_000.0 + 86400.0,
+    )
+
+    assert bound is False
+    assert assigned == [], "an unverified handle must not join the job"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="pidfd is POSIX")
+def test_posix_pidfd_checks_identity_before_signalling(monkeypatch) -> None:
+    """A pidfd opened after a pid reuse names the wrong process."""
+    sent: list[int] = []
+    monkeypatch.setattr(os, "pidfd_open", lambda _pid: 99, raising=False)
+    monkeypatch.setattr(
+        signal,
+        "pidfd_send_signal",
+        lambda _fd, sig: sent.append(sig),
+        raising=False,
+    )
+    monkeypatch.setattr(os, "close", lambda _fd: None)
+    monkeypatch.setattr(
+        io_helpers,
+        "process_started_at",
+        lambda *_a, **_k: 1_000_000.0,
+    )
+    monkeypatch.setattr(
+        io_helpers,
+        "pid_is_alive",
+        lambda *_a, **_k: True,
+    )
+
+    stop_server_by_pid(
+        4321,
+        kill_timeout=1.0,
+        expected_started_at=1_000_000.0 + 86400.0,
+    )
+
+    assert sent == [], "an unverified pidfd must not be signalled"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="handle path is Windows-only")
@@ -2656,6 +2735,7 @@ async def test_switching_models_stops_the_adopted_server(
     )
     _record(backend, pid=4321, port=51000, model_name="A", model_path=model_a)
     _trust_record(monkeypatch)
+    _accept_job(monkeypatch, backend)
     monkeypatch.setattr(
         backend,
         "_is_port_available",

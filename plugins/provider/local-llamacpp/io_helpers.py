@@ -159,7 +159,11 @@ class ServerJob:
                 ctypes.get_last_error(),
             )
 
-    def assign_pid(self, pid: int) -> None:
+    def assign_pid(
+        self,
+        pid: int,
+        expected_started_at: float | None = None,
+    ) -> bool:
         """Put an already-running server in the job, by pid.
 
         Adopting a server left behind by an earlier run means there is no
@@ -167,9 +171,19 @@ class ServerJob:
         instead. Without this the adopted process stays outside the job and
         the protection this class exists for does not cover it: it would
         outlive the next crash just like the original orphan did.
+
+        A pid can be reused between the probe and ``OpenProcess``. Binding the
+        new process would put an unrelated thing in the job, and closing the
+        job would then terminate it. ``expected_started_at`` is compared
+        against the handle's own creation time, so a handle that names a
+        different process is never bound. Returns whether the process is now
+        in the job.
         """
-        if os.name != "nt" or pid <= 0:
-            return
+        if os.name != "nt":
+            # No job on POSIX: the process group and PDEATHSIG cover it.
+            return True
+        if pid <= 0:
+            return False
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.argtypes = [
             wintypes.DWORD,
@@ -182,8 +196,11 @@ class ServerJob:
 
         process_set_quota = 0x0100
         process_terminate = 0x0001
+        process_query_limited_information = 0x1000
         handle = kernel32.OpenProcess(
-            process_set_quota | process_terminate,
+            process_set_quota
+            | process_terminate
+            | process_query_limited_information,
             False,
             pid,
         )
@@ -194,10 +211,21 @@ class ServerJob:
                 pid,
                 ctypes.get_last_error(),
             )
-            return
+            return False
         try:
+            if expected_started_at is not None:
+                created_at = _windows_creation_time(kernel32, handle)
+                if created_at is None or (
+                    abs(created_at - expected_started_at) > 1.0
+                ):
+                    logger.warning(
+                        "Not binding pid %s to its job: it is no longer the "
+                        "adopted llama-server",
+                        pid,
+                    )
+                    return False
             if self._handle is None and not self._create():
-                return
+                return False
             if not _KERNEL32.AssignProcessToJobObject(
                 self._handle,
                 wintypes.HANDLE(handle),
@@ -208,6 +236,8 @@ class ServerJob:
                     pid,
                     ctypes.get_last_error(),
                 )
+                return False
+            return True
         finally:
             kernel32.CloseHandle(handle)
 
@@ -472,7 +502,9 @@ def stop_server_by_pid(
         if pidfd is not None:
             try:
                 _stop_through_pidfd(
+                    pid,
                     pidfd,
+                    expected_started_at,
                     graceful_timeout,
                     kill_timeout,
                 )
@@ -511,9 +543,26 @@ def stop_server_by_pid(
     raise RuntimeError("llama.cpp did not exit")
 
 
-def _stop_through_pidfd(pidfd, graceful_timeout, kill_timeout):
-    """Signal and wait through a pidfd, which names one process object."""
+def _stop_through_pidfd(
+    pid,
+    pidfd,
+    expected_started_at,
+    graceful_timeout,
+    kill_timeout,
+):
+    """Signal and wait through a pidfd, after confirming who it names.
+
+    A pidfd opened after the pid was reused already names the wrong process:
+    it keeps both signals on that process, but that process is not the server.
+    The creation time of the process the pid points at now must therefore
+    match the recorded one before anything is signalled.
+    """
     import select
+
+    if expected_started_at is not None:
+        current = process_started_at(pid)
+        if current is None or abs(current - expected_started_at) > 1.0:
+            return
 
     for sig, timeout in (
         (signal.SIGTERM, graceful_timeout),
@@ -604,6 +653,14 @@ def _windows_creation_time(kernel32, handle):
     import ctypes
     from ctypes import wintypes
 
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
     created = wintypes.FILETIME()
     exited = wintypes.FILETIME()
     kernel = wintypes.FILETIME()

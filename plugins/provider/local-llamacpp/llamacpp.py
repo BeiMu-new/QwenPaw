@@ -1080,8 +1080,22 @@ class LlamaCppBackend(BinaryDownloads):
         self._server_process = None
         # Adopted without a Popen, so bind it to the job by pid: otherwise the
         # server we just claimed sits outside the job and outlives the next
-        # crash exactly as the original orphan did.
-        self._server_job.assign_pid(record["pid"])
+        # crash exactly as the original orphan did. The binding re-opens the
+        # process and compares its creation time, so a pid reused since the
+        # probe is refused instead of joining the job and being killed with it.
+        if not self._server_job.assign_pid(
+            record["pid"],
+            expected_started_at=created_at,
+        ):
+            logger.warning(
+                "Not adopting pid %s: it could not be bound to the job",
+                record["pid"],
+            )
+            self._adopted_pid = None
+            self._adopted_started_at = None
+            self._server_port = None
+            self._server_model_name = None
+            return None
         logger.info(
             "Adopted the running llama.cpp server pid %s on port %s for model %s",
             record["pid"],
