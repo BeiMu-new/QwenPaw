@@ -23,6 +23,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from ...providers.capping_formatter import (
     MAX_IMAGE_SIDE,
     MAX_INLINE_MEDIA_BYTES,
+    inline_media_size,
 )
 from ...utils.io_utils import run_sync_io
 
@@ -508,12 +509,51 @@ def _rescale_block(
     return None
 
 
+def _block_media_size(item: Any) -> int:
+    """Inline-media bytes of one block, or 0 when it carries none."""
+    source = (
+        item.get("source")
+        if isinstance(item, dict)
+        else getattr(item, "source", None)
+    )
+    size = inline_media_size(source)
+    return size if size is not None else 0
+
+
+def _sum_media_sizes(value: Any) -> int:
+    """Inline-media bytes anywhere under *value*.
+
+    Used to reserve what the rest of the request already spends, so a tiled
+    group is cut against the room left for it rather than the whole budget.
+    Measuring only this image would let another image arrive afterwards and
+    push the group over the budget, where the formatter drops its oldest
+    tiles and sends the remainder.
+    """
+    if isinstance(value, list):
+        total = 0
+        for item in value:
+            total += _block_media_size(item)
+            total += _sum_media_sizes(item)
+        return total
+    if isinstance(value, dict):
+        return sum(
+            _sum_media_sizes(value.get(key)) for key in ("content", "output")
+        )
+    total = 0
+    for attribute in ("content", "output"):
+        nested = getattr(value, attribute, None)
+        if isinstance(nested, list):
+            total += _sum_media_sizes(nested)
+    return total
+
+
 def _rescale_value(
     value: Any,
     *,
     max_bytes: int,
     max_side: int,
     max_total_bytes: int | None = None,
+    request_media_total: int = 0,
     observed_sides: list[int] | None = None,
 ) -> int:
     """Recursively rescale base64 images in messages and tool results.
@@ -526,11 +566,22 @@ def _rescale_value(
         index = 0
         while index < len(value):
             item = value[index]
+            group_budget = max_total_bytes
+            if max_total_bytes is not None and request_media_total:
+                # Cut against the room this image has after the rest of the
+                # request, not the whole budget: another image on the same
+                # request would otherwise push the group over it and the
+                # formatter would drop its oldest tiles.
+                own = _block_media_size(item)
+                group_budget = max(
+                    0,
+                    max_total_bytes - (request_media_total - own),
+                )
             replacement = _rescale_block(
                 item,
                 max_bytes=max_bytes,
                 max_side=max_side,
-                max_total_bytes=max_total_bytes,
+                max_total_bytes=group_budget,
                 observed_sides=observed_sides,
             )
             if replacement is None:
@@ -539,6 +590,7 @@ def _rescale_value(
                     max_bytes=max_bytes,
                     max_side=max_side,
                     max_total_bytes=max_total_bytes,
+                    request_media_total=request_media_total,
                     observed_sides=observed_sides,
                 )
                 index += 1
@@ -555,6 +607,7 @@ def _rescale_value(
                 max_bytes=max_bytes,
                 max_side=max_side,
                 max_total_bytes=max_total_bytes,
+                request_media_total=request_media_total,
                 observed_sides=observed_sides,
             )
             for key in ("content", "output")
@@ -569,6 +622,7 @@ def _rescale_value(
                 max_bytes=max_bytes,
                 max_side=max_side,
                 max_total_bytes=max_total_bytes,
+                request_media_total=request_media_total,
                 observed_sides=observed_sides,
             )
     return total
@@ -598,6 +652,9 @@ def downscale_oversized_images(
         max_bytes=max_bytes,
         max_side=max_side,
         max_total_bytes=max_total_bytes,
+        request_media_total=(
+            _sum_media_sizes(msgs) if max_total_bytes is not None else 0
+        ),
         observed_sides=observed_sides,
     )
 

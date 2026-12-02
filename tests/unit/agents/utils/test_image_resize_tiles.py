@@ -203,6 +203,60 @@ def test_a_tile_group_over_the_request_budget_is_not_cut() -> None:
     )
 
 
+def test_another_image_on_the_request_never_splits_the_group() -> None:
+    """A later image must not cost the group its head.
+
+    The budget used to be judged per image: eight tiles fit on their own, so
+    they were cut; the next image then pushed the request over the budget and
+    the formatter dropped the oldest tile, sending seven of eight. The group
+    now has to fit the room left after the rest of the request.
+    """
+    raw = _tall_page(2540, 18410)
+    tiles = tile_image_bytes(raw, "image/png", max_side=2576, max_bytes=0)
+    assert tiles is not None
+    group_bytes = sum(len(payload) for payload, _ in tiles)
+    small = _png(120, 120)
+    # The budget compares decoded payload bytes, not base64 characters.
+    small_bytes = len(small)
+
+    msg = Msg(
+        name="user",
+        role="user",
+        content=[
+            DataBlock(
+                source=Base64Source(
+                    data=base64.b64encode(raw).decode("ascii"),
+                    media_type="image/png",
+                ),
+            ),
+            DataBlock(
+                source=Base64Source(
+                    data=base64.b64encode(small).decode("ascii"),
+                    media_type="image/png",
+                ),
+            ),
+        ],
+    )
+
+    changed = downscale_oversized_images(
+        [msg],
+        max_side=2576,
+        max_bytes=0,
+        max_total_bytes=group_bytes + small_bytes - 1,
+    )
+
+    # The group is refused as a unit: one whole page plus the small image,
+    # never seven of the eight tiles. Only the screenshot is changed.
+    assert changed == 1
+    assert len(msg.content) == 2
+    width, height = _size_of(base64.b64decode(msg.content[0].source.data))
+    assert (width, height) == (355, 2576)
+    assert _size_of(base64.b64decode(msg.content[1].source.data)) == (
+        120,
+        120,
+    )
+
+
 def test_over_budget_group_falls_back_to_a_single_scaled_image() -> None:
     """The caller keeps one whole page instead of the second half of one."""
     raw = _tall_page(2540, 18410)
