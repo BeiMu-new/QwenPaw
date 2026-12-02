@@ -446,16 +446,18 @@ def _rescale_block(
             max_total_bytes=max_total_bytes,
         )
         if tiles is not None:
+            group = f"qwenpaw-tile:{id(block)}"
             return [
                 {
                     **block,
+                    "name": f"{group}:{index}",
                     "source": {
                         **source,
                         "data": base64.b64encode(tile).decode("ascii"),
                         "media_type": tile_type,
                     },
                 }
-                for tile, tile_type in tiles
+                for index, (tile, tile_type) in enumerate(tiles)
             ]
         replaced = _rescale_source(
             data,
@@ -483,16 +485,18 @@ def _rescale_block(
             max_total_bytes=max_total_bytes,
         )
         if tiles is not None:
+            group = f"qwenpaw-tile:{id(block)}"
             return [
                 block.model_copy(
                     update={
+                        "name": f"{group}:{index}",
                         "source": Base64Source(
                             data=base64.b64encode(tile).decode("ascii"),
                             media_type=tile_type,
                         ),
                     },
                 )
-                for tile, tile_type in tiles
+                for index, (tile, tile_type) in enumerate(tiles)
             ]
         replaced = _rescale_source(
             data,
