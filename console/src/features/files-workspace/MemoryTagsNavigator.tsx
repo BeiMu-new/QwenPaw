@@ -48,12 +48,14 @@ export default function MemoryTagsNavigator({
   const [failed, setFailed] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
+  const [rebuildError, setRebuildError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setFailed(false);
     setUnavailable(false);
+    setRebuildError(null);
     const pending =
       tag === null
         ? agentsApi.getMemoryTags(agentId, page, controller.signal)
@@ -92,12 +94,31 @@ export default function MemoryTagsNavigator({
     return () => window.removeEventListener("focus", onFocus);
   }, []);
 
+  const rebuildFailureDetail = (error: unknown): string => {
+    const detail = parseErrorDetail(error) as unknown;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (detail && typeof detail === "object") {
+      const message = (detail as { message?: unknown }).message;
+      if (typeof message === "string" && message.trim()) return message;
+    }
+    if (error instanceof Error && error.message.trim()) {
+      return error.message;
+    }
+    return t("files.memoryTagsRebuildFailedUnknown");
+  };
+
   const rebuildIndex = () => {
     setRebuilding(true);
+    setRebuildError(null);
     void agentsApi
-      .rebuildMemoryIndex(agentId, "all")
+      .rebuildMemoryIndex(agentId, "tag")
       .then(() => setRefresh((value) => value + 1))
-      .catch(() => setFailed(true))
+      .catch((error) => {
+        // Keep the "why this pane is empty" state and surface the rebuild
+        // error beside the button, instead of leaving the button looking
+        // untouched after a 409/500 or a network failure.
+        setRebuildError(rebuildFailureDetail(error));
+      })
       .finally(() => setRebuilding(false));
   };
 
@@ -173,6 +194,13 @@ export default function MemoryTagsNavigator({
             >
               {rebuilding ? t("common.loading") : t("files.memoryTagsRebuild")}
             </button>
+            {rebuildError !== null && (
+              <p role="alert">
+                {t("files.memoryTagsRebuildFailed", {
+                  error: rebuildError,
+                })}
+              </p>
+            )}
           </div>
         ) : failed ? (
           <div role="alert">

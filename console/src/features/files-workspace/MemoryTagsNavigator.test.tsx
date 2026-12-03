@@ -20,8 +20,11 @@ vi.mock("../../api/modules/agents", () => ({
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (key: string, values?: { count?: number }) =>
-      values?.count === undefined ? key : `${key}:${values.count}`,
+    t: (key: string, values?: { count?: number; error?: string }) => {
+      if (values?.count !== undefined) return `${key}:${values.count}`;
+      if (values?.error !== undefined) return `${key}:${values.error}`;
+      return key;
+    },
     i18n: { language: "en" },
   }),
 }));
@@ -247,7 +250,7 @@ describe("MemoryTagsNavigator", () => {
       message: "Memory tag index is unavailable",
       rebuild: {
         endpoint: "/agents/bot/memory/reindex",
-        scopes: ["all", "embedding"],
+        scopes: ["tag"],
       },
     };
     vi.mocked(agentsApi.getMemoryTagFiles).mockRejectedValueOnce(
@@ -255,7 +258,7 @@ describe("MemoryTagsNavigator", () => {
     );
     vi.mocked(agentsApi.rebuildMemoryIndex).mockResolvedValue({
       status: "completed",
-      scope: "all",
+      scope: "tag",
     });
 
     render(<MemoryTagsNavigator {...props()} tag="赵六" />);
@@ -270,8 +273,43 @@ describe("MemoryTagsNavigator", () => {
     );
 
     await waitFor(() =>
-      expect(agentsApi.rebuildMemoryIndex).toHaveBeenCalledWith("bot", "all"),
+      expect(agentsApi.rebuildMemoryIndex).toHaveBeenCalledWith("bot", "tag"),
     );
+  });
+
+  it("shows why a rebuild failed instead of only re-enabling the button", async () => {
+    const detail = {
+      code: "tag_index_unavailable",
+      message: "Memory tag index is unavailable",
+      rebuild: { endpoint: "/agents/bot/memory/reindex", scopes: ["tag"] },
+    };
+    vi.mocked(agentsApi.getMemoryTagFiles).mockRejectedValueOnce(
+      new Error(`unavailable - ${JSON.stringify({ detail })}`),
+    );
+    vi.mocked(agentsApi.rebuildMemoryIndex).mockRejectedValueOnce(
+      new Error(
+        `Request failed (409) - ${JSON.stringify({
+          detail:
+            "Embedding index rebuild requires an enabled embedding configuration",
+        })}`,
+      ),
+    );
+
+    render(<MemoryTagsNavigator {...props()} tag="赵六" />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "files.memoryTagsRebuild" }),
+    );
+
+    expect(
+      await screen.findByText(/files.memoryTagsRebuildFailed/),
+    ).toHaveTextContent(
+      "Embedding index rebuild requires an enabled embedding configuration",
+    );
+    expect(
+      screen.getByRole("button", { name: "files.memoryTagsRebuild" }),
+    ).toBeEnabled();
+    expect(screen.getByText("files.memoryTagsUnavailable")).toBeInTheDocument();
   });
 
   it("keeps the generic retry when the failure carries no tag-index code", async () => {
