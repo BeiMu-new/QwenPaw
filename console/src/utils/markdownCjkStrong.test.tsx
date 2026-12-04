@@ -717,6 +717,27 @@ describe("protected inline boundaries through ChatMarkdown", () => {
     expect(app.container.textContent ?? "").toContain("**");
   });
 
+  it("does not recover inside a nested raw HTML element", () => {
+    // The nearest preceding tag is `</i>`, so an adjacent-tag guard misses
+    // that the candidate is still inside `<kbd>`. Stock leaves the run literal.
+    const content = "<kbd><i></i>**键。**值</kbd>";
+    const app = render(<ChatMarkdown content={content} allowHtml />);
+    expect(strongTexts(app.container)).toEqual([]);
+    expect(app.container.textContent ?? "").toContain("**键。**值");
+  });
+
+  it("does not count brackets inside a complete code span", () => {
+    // `[` is codespan content, not document syntax. Counting it made the
+    // bracket balance look broken and kept `**甲 [`。**乙` literal.
+    const content = "**甲 `[`。**乙";
+    const sdk = render(<SdkMarkdown content={content} />);
+    const app = render(<ChatMarkdown content={content} />);
+    expect(strongTexts(sdk.container)).toEqual([]);
+    expect(strongTexts(app.container)).toEqual(["甲 [。"]);
+    expect(app.container.querySelector("code")?.textContent).toBe("[");
+    expect(app.container.textContent ?? "").not.toContain("**");
+  });
+
   it("still recovers on both sides of a void tag", () => {
     // `<br>` is void: a candidate between two `<br>` tokens is not element
     // content, so both spans must recover.

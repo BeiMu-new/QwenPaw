@@ -70,6 +70,24 @@ const HAS_WORD = /[\p{L}\p{N}]/u;
  * structure (math, HTML, strikethrough) that stock deliberately left alone. */
 const SPANNABLE = new Set(["text", "codespan", "link", "image"]);
 
+/** HTML elements that never open an element for nesting purposes. */
+const VOID_HTML = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
 function textToken(raw: string): Tokens.Text {
   return { type: "text", raw, text: raw, escaped: false };
 }
@@ -287,22 +305,31 @@ function rewriteInline(tokens: Token[]): boolean {
   if (!hits.length) return false;
 
   const spans = spansOf(tokens);
-  // Nearest raw-HTML token on either side of every index. The element guard
-  // needs to look past inline nodes (`<kbd>`x` **键。**值</kbd>`), and walking
-  // outwards per candidate made this quadratic on a paragraph with no HTML at
-  // all: every candidate scanned the whole array to the start and to the end.
-  const previousHtml = new Int32Array(tokens.length);
-  const nextHtml = new Int32Array(tokens.length);
+  // Depth of the raw-HTML element stack before every token. A candidate is
+  // element content whenever the stack is non-empty at its opening run:
+  // `<kbd><i></i>**键。**值</kbd>` must not recover even though `</i>` is the
+  // nearest preceding tag, and `<kbd>`x` **键。**值</kbd>` must not recover
+  // across the codespan either. Void tags (`<br>`, `<img>`, …) never open an
+  // element, so `**甲。**乙<br>**丙。**丁` still recovers on both sides.
+  const htmlDepthBefore = new Int32Array(tokens.length);
   {
-    let last = -1;
+    const stack: string[] = [];
     for (let index = 0; index < tokens.length; index += 1) {
-      previousHtml[index] = last;
-      if (tokens[index].type === "html") last = index;
-    }
-    let next = -1;
-    for (let index = tokens.length - 1; index >= 0; index -= 1) {
-      nextHtml[index] = next;
-      if (tokens[index].type === "html") next = index;
+      htmlDepthBefore[index] = stack.length;
+      const token = tokens[index];
+      if (token.type !== "html") continue;
+      const raw = rawOf(token).trim();
+      const closing = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>$/.exec(raw);
+      if (closing) {
+        const name = closing[1].toLowerCase();
+        const at = stack.lastIndexOf(name);
+        if (at >= 0) stack.length = at;
+        continue;
+      }
+      const opening = /^<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>$/.exec(raw);
+      if (!opening || /\/\s*>$/.test(raw)) continue;
+      const name = opening[1].toLowerCase();
+      if (!VOID_HTML.has(name)) stack.push(name);
     }
   }
   const usable = hits.filter((hit) => {
@@ -322,32 +349,15 @@ function rewriteInline(tokens: Token[]): boolean {
     for (let index = openIndex; index <= closeIndex; index += 1) {
       if (!SPANNABLE.has(tokens[index].type)) return false;
     }
-    // A candidate sitting inside a raw-HTML element (`<kbd>**甲。**乙</kbd>`)
-    // is literal content that stock leaves alone. The enclosing tags need not
-    // be adjacent: `<kbd>`x` **键。**值</kbd>` puts a codespan between the
-    // opening tag and the candidate. Refuse only when the nearest html tokens
-    // on either side form a matching open/close pair — `<br>` is a void
-    // element, so `**甲。**乙<br>**丙。**丁<br>` still recovers on both sides.
-    const beforeTag = previousHtml[openIndex];
-    const afterTag = nextHtml[closeIndex];
-    if (beforeTag >= 0 && afterTag >= 0) {
-      const opening = /^<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>$/.exec(
-        rawOf(tokens[beforeTag]),
-      );
-      const closing = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>$/.exec(
-        rawOf(tokens[afterTag]),
-      );
-      if (
-        opening &&
-        closing &&
-        opening[1].toLowerCase() === closing[1].toLowerCase()
-      ) {
-        return false;
-      }
-    }
+    // A candidate opened inside a raw-HTML element is literal content stock
+    // left alone, regardless of how many nested/self-closing tags sit between
+    // the element's opener and the delimiter run.
+    if (htmlDepthBefore[openIndex] > 0) return false;
     // An unclosed backtick inside the body means stock never produced a
-    // codespan there; recovering across it would contradict stock.
-    const body = concat.slice(hit.start + 2, hit.end - 2);
+    // codespan there; recovering across it would contradict stock. Read the
+    // masked copy so a `[` or backtick inside a *complete* codespan/link is
+    // not counted as document syntax (the reviewer's `**甲 `[`。**乙` case).
+    const body = masked.slice(hit.start + 2, hit.end - 2);
     const ticks = (body.match(/`/gu) ?? []).length;
     if (ticks % 2 === 1) return false;
     const opens = (body.match(/\[/gu) ?? []).length;
