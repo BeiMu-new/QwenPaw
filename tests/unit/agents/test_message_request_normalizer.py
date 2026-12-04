@@ -1063,6 +1063,297 @@ def test_historical_omission_drops_the_success_line():
     assert "Image loaded" not in output[0].text
 
 
+def test_partial_strip_keeps_a_third_party_tools_text():
+    """Only view_media's known success line is a media announcement.
+
+    A third-party tool can return an image and a sentence that starts with
+    the same words ("Image loaded successfully. OCR result: 42"). The strip
+    pass used a prefix match and deleted the OCR result with the image.
+    """
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[
+            ToolResultBlock(
+                id="call_ocr",
+                name="third_party_ocr",
+                output=[
+                    _tool_result_image(),
+                    TextBlock(
+                        text="Image loaded successfully. OCR result: 42",
+                    ),
+                ],
+            ),
+        ],
+    )
+
+    stripped = _strip_media_blocks_in_place([msg])
+
+    assert stripped == 1
+    output = msg.content[0].output
+    assert isinstance(output, list)
+    texts = [block.text for block in output if isinstance(block, TextBlock)]
+    assert "Image loaded successfully. OCR result: 42" in texts
+
+
+def test_historical_omission_keeps_a_third_party_tools_text():
+    """The historical omission path must not delete the same OCR result."""
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[
+            ToolResultBlock(
+                id="call_ocr",
+                name="third_party_ocr",
+                output=[
+                    DataBlock(
+                        id="image",
+                        source=URLSource(
+                            url="file:///tmp/photo.png",
+                            media_type="image/png",
+                        ),
+                    ),
+                    TextBlock(
+                        text="Image loaded successfully. OCR result: 42",
+                    ),
+                ],
+            ),
+        ],
+        metadata={"qwenpaw_omitted_media_ids": ["image"]},
+    )
+
+    _omit_rejected_media([msg])
+
+    output = msg.content[0].output
+    assert isinstance(output, list)
+    texts = [block.text for block in output if isinstance(block, TextBlock)]
+    assert "Image loaded successfully. OCR result: 42" in texts
+    assert any(text.startswith("[image/png omitted") for text in texts)
+
+
+@pytest.mark.parametrize(
+    ("media_type", "success_text", "tool_name", "kwargs"),
+    [
+        (
+            "audio/mpeg",
+            "Audio loaded in native mode: a.mp3",
+            "view_audio",
+            {"audio_only": True},
+        ),
+        (
+            "video/mp4",
+            "Video loaded: a.mp4",
+            "view_video",
+            {"video_only": True},
+        ),
+    ],
+)
+def test_targeted_strip_replaces_its_success_line(
+    media_type,
+    success_text,
+    tool_name,
+    kwargs,
+):
+    """Stripping only audio/video must not leave a bare "loaded" claim."""
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[
+            ToolResultBlock(
+                id="call_media",
+                name=tool_name,
+                output=[
+                    _data_block(media_type),
+                    TextBlock(text=success_text),
+                ],
+            ),
+        ],
+    )
+
+    stripped = _strip_media_blocks_in_place([msg], **kwargs)
+
+    assert stripped == 1
+    output = msg.content[0].output
+    assert isinstance(output, list)
+    assert len(output) == 1
+    assert isinstance(output[0], TextBlock)
+    assert output[0].text == MEDIA_UNSUPPORTED_PLACEHOLDER
+
+
+def test_audio_only_keeps_the_image_announcement():
+    """The image is still sent, so its "Image loaded" line must stay."""
+    image_result = ToolResultBlock(
+        id="call_image",
+        name="view_image",
+        output=[
+            _tool_result_image(),
+            TextBlock(text="Image loaded: still-visible.png"),
+        ],
+    )
+    audio_result = ToolResultBlock(
+        id="call_audio",
+        name="view_audio",
+        output=[
+            _data_block("audio/mpeg"),
+            TextBlock(text="Audio loaded in native mode: still-present.mp3"),
+        ],
+    )
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[image_result, audio_result],
+    )
+
+    _strip_media_blocks_in_place([msg], audio_only=True)
+
+    image_texts = [
+        block.text
+        for block in image_result.output
+        if isinstance(block, TextBlock)
+    ]
+    audio_texts = [
+        block.text
+        for block in audio_result.output
+        if isinstance(block, TextBlock)
+    ]
+    assert "Image loaded: still-visible.png" in image_texts
+    assert "Audio loaded in native mode: still-present.mp3" not in audio_texts
+    assert MEDIA_UNSUPPORTED_PLACEHOLDER in audio_texts
+
+
+def test_video_only_keeps_the_audio_announcement():
+    """The audio is still sent, so its success line must stay."""
+    audio_result = ToolResultBlock(
+        id="call_audio",
+        name="view_audio",
+        output=[
+            _data_block("audio/mpeg"),
+            TextBlock(text="Audio loaded in native mode: still-present.mp3"),
+        ],
+    )
+    video_result = ToolResultBlock(
+        id="call_video",
+        name="view_video",
+        output=[
+            _data_block("video/mp4"),
+            TextBlock(text="Video loaded: still-present.mp4"),
+        ],
+    )
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[audio_result, video_result],
+    )
+
+    _strip_media_blocks_in_place([msg], video_only=True)
+
+    audio_texts = [
+        block.text
+        for block in audio_result.output
+        if isinstance(block, TextBlock)
+    ]
+    video_texts = [
+        block.text
+        for block in video_result.output
+        if isinstance(block, TextBlock)
+    ]
+    assert "Audio loaded in native mode: still-present.mp3" in audio_texts
+    assert "Video loaded: still-present.mp4" not in video_texts
+    assert MEDIA_UNSUPPORTED_PLACEHOLDER in video_texts
+
+
+def test_audio_only_does_not_replace_a_kept_image_line_in_the_same_result():
+    """Only the removed modality's success line may be swapped.
+
+    A result can carry more than one media block. Stripping its audio must
+    leave the image's "Image loaded: ..." alone, even though the same result
+    lost media.
+    """
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[
+            ToolResultBlock(
+                id="call_media",
+                name="view_image",
+                output=[
+                    _tool_result_image(),
+                    TextBlock(text="Image loaded: still-visible.png"),
+                    _data_block("audio/mpeg"),
+                    TextBlock(
+                        text="Audio loaded in native mode: still-present.mp3",
+                    ),
+                ],
+            ),
+        ],
+    )
+
+    _strip_media_blocks_in_place([msg], audio_only=True)
+
+    texts = [
+        block.text
+        for block in msg.content[0].output
+        if isinstance(block, TextBlock)
+    ]
+    assert "Image loaded: still-visible.png" in texts
+
+
+def test_third_party_colon_lookalike_survives_strip():
+    """`Image loaded: ...; OCR result: ...` from another tool is not ours."""
+    text = "Image loaded: scan.png; OCR result: 42"
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[
+            ToolResultBlock(
+                id="call_ocr",
+                name="third_party_ocr",
+                output=[_tool_result_image(), TextBlock(text=text)],
+            ),
+        ],
+    )
+
+    _strip_media_blocks_in_place([msg])
+
+    output = msg.content[0].output
+    assert any(
+        isinstance(block, TextBlock) and block.text == text for block in output
+    )
+
+
+def test_third_party_colon_lookalike_survives_historical_omission():
+    """Same text, but reached through the recorded-omission path."""
+    text = "Image loaded: scan.png; OCR result: 42"
+    msg = Msg(
+        name="tool",
+        role="assistant",
+        content=[
+            ToolResultBlock(
+                id="call_ocr",
+                name="third_party_ocr",
+                output=[
+                    DataBlock(
+                        id="image",
+                        source=URLSource(
+                            url="file:///tmp/scan.png",
+                            media_type="image/png",
+                        ),
+                    ),
+                    TextBlock(text=text),
+                ],
+            ),
+        ],
+        metadata={"qwenpaw_omitted_media_ids": ["image"]},
+    )
+
+    _omit_rejected_media([msg])
+
+    output = msg.content[0].output
+    assert any(
+        isinstance(block, TextBlock) and block.text == text for block in output
+    )
+
+
 def test_fully_stripped_block_still_uses_placeholder():
     """The all-media case collapses to a single placeholder string."""
     msg = Msg(

@@ -9,6 +9,7 @@ stored conversation state.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from copy import deepcopy
 from typing import Any
@@ -55,10 +56,25 @@ _OMITTED_MEDIA_REASON = "qwenpaw_omitted_media_reason"
 
 # The success text ``view_media`` appends next to the media it returns. When
 # the media is stripped the line stays behind and still tells the model the
-# file arrived, which is the misreading reported in #8629. Only these prefixes
-# are matched: the multimodal fallback hint occupies the same slot but says the
-# model cannot receive the file, so that one has to survive.
-_MEDIA_LOADED_TEXT_PREFIXES = ("Image loaded", "Video loaded", "Audio loaded")
+# file arrived, which is the misreading reported in #8629. Only the tool that
+# produced the media owns that line, and only for its own modality: a
+# third-party tool can return ``Image loaded: scan.png; OCR result: 42`` and
+# that text has to survive. The multimodal fallback hint says the model cannot
+# receive the file, so it must also survive.
+_MEDIA_TOOL_ANNOUNCEMENTS = {
+    "view_image": (
+        re.compile(r"Image loaded(?:: .+| from remote source\.)"),
+        "image",
+    ),
+    "view_video": (
+        re.compile(r"Video loaded(?:: .+| from URL: .+)"),
+        "video",
+    ),
+    "view_audio": (
+        re.compile(r"Audio loaded in native mode: .+"),
+        "audio",
+    ),
+}
 
 
 def _get(value: Any, key: str, default: Any = None) -> Any:
@@ -216,17 +232,60 @@ def _media_placeholder_text(
     return f"[{media_type} omitted ({limit}){suffix}]"
 
 
-def _is_media_loaded_announcement(item: Any) -> bool:
-    """Whether a block is ``view_media``'s success line for the media beside it.
+def _media_loaded_announcement_kind(
+    tool_name: Any,
+    item: Any,
+) -> str | None:
+    """Return the modality of ``view_media``'s success line, if this is one.
 
     ``view_image`` and friends return ``[media, TextBlock("Image loaded: ...")]``.
     Stripping the media leaves the line announcing a file the model is not
     receiving, so the strip pass has to swap it rather than keep it.
+
+    The owning tool is part of the identity: a third-party tool can return an
+    image and text such as ``Image loaded: scan.png; OCR result: 42``. Matching
+    the text alone still deleted that result from the three paths that clean
+    tool results. Only the tool that emits the success line may have it
+    replaced.
     """
+    entry = _MEDIA_TOOL_ANNOUNCEMENTS.get(tool_name)
+    if entry is None:
+        return None
+    pattern, kind = entry
     text = _get(item, "text")
-    return isinstance(text, str) and text.startswith(
-        _MEDIA_LOADED_TEXT_PREFIXES,
-    )
+    if not isinstance(text, str):
+        return None
+    if pattern.fullmatch(text.strip()) is None:
+        return None
+    return kind
+
+
+def _replace_omitted_media(
+    blocks: list[Any],
+    omitted: set[str],
+    reason: str | None,
+) -> set[str]:
+    """Swap recorded-omitted media blocks for text; return their modalities."""
+    kinds: set[str] = set()
+    for index, block in enumerate(blocks):
+        block_id = _get(block, "id")
+        if not (
+            _is_media_block(block)
+            and isinstance(block_id, str)
+            and block_id in omitted
+        ):
+            continue
+        if _is_audio_block(block):
+            kinds.add("audio")
+        elif _is_video_block(block):
+            kinds.add("video")
+        elif not _is_document_block(block):
+            kinds.add("image")
+        blocks[index] = TextBlock(
+            id=block_id,
+            text=_media_placeholder(block, reason),
+        )
+    return kinds
 
 
 def _omit_rejected_media(msgs: list[Msg]) -> None:
@@ -236,40 +295,41 @@ def _omit_rejected_media(msgs: list[Msg]) -> None:
         if not omitted:
             continue
         reason = _omitted_reason(msg)
-        for blocks in _media_block_lists(msg):
-            replaced_media = False
-            for index, block in enumerate(blocks):
-                block_id = _get(block, "id")
-                if (
-                    _is_media_block(block)
-                    and isinstance(block_id, str)
-                    and block_id in omitted
-                ):
-                    blocks[index] = TextBlock(
-                        id=block_id,
-                        text=_media_placeholder(block, reason),
-                    )
-                    replaced_media = True
-            if not replaced_media:
+        content = _get(msg, "content")
+        if not isinstance(content, list):
+            continue
+        # The message itself may carry user media. Replace it, but do not
+        # touch text: a user's own sentence can look like a status line.
+        _replace_omitted_media(content, omitted, reason)
+        for block in content:
+            block_type = _get(block, "type")
+            if block_type not in ("tool_result", "hint"):
                 continue
-            if blocks is msg.content:
-                # This list is the message itself: a user's own sentence may
-                # start with the same words ("Image loaded slowly yesterday.
-                # Compare the timings."). The success line is produced inside
-                # a tool result, so only the nested lists are cleaned.
+            nested = _get(
+                block,
+                "output" if block_type == "tool_result" else "hint",
+            )
+            if not isinstance(nested, list):
+                continue
+            replaced_kinds = _replace_omitted_media(
+                nested,
+                omitted,
+                reason,
+            )
+            if not replaced_kinds or block_type != "tool_result":
                 continue
             # The success line beside the media still says the model received
-            # a file this request does not carry. Drop it together with the
-            # media it announces: leaving it is the misreading #8629 reports
-            # for the strip path, and this historical omission path had the
-            # same gap.
-            kept = [
+            # a file this request does not carry. Drop only the line that
+            # belongs to the removed modality and to the tool that emitted it:
+            # another media block in the same result (and its own success
+            # line) is still being sent.
+            tool_name = _get(block, "name")
+            nested[:] = [
                 item
-                for item in blocks
-                if not _is_media_loaded_announcement(item)
+                for item in nested
+                if _media_loaded_announcement_kind(tool_name, item)
+                not in replaced_kinds
             ]
-            if len(kept) != len(blocks):
-                blocks[:] = kept
 
 
 def _clean_provider_specific_fields(
@@ -551,12 +611,16 @@ def _strip_media_blocks_in_place(
     else:
         should_strip = _is_media_block
 
-    # Only the blanket "this model takes no media at all" strip gets an
-    # explicit omission marker. Targeted strips (audio/video/document) are
-    # deliberate per-modality decisions and keep their current output shape.
+    # A blanket "this model takes no media at all" strip, and the targeted
+    # audio/video strips, must not leave the modality's success line behind.
+    # The targeted strips only replace an announcement that is actually
+    # there; they do not invent a marker for a tool result that never
+    # announced the media. Document/empty-payload strips keep their current
+    # output shape.
     mark_omission = not (
         empty_only or document_only or audio_only or video_only
     )
+    replace_announcement = not (empty_only or document_only)
 
     for msg in msgs:
         if not isinstance(msg.content, list):
@@ -583,28 +647,45 @@ def _strip_media_blocks_in_place(
             )
             if btype == "tool_result" and isinstance(output, list):
                 original_len = len(output)
+                removed = [item for item in output if should_strip(item)]
                 filtered = [item for item in output if not should_strip(item)]
                 stripped_count = original_len - len(filtered)
                 total_stripped += stripped_count
                 stripped_this_message += stripped_count
                 if filtered:
                     replacement: Any = filtered
-                    if stripped_count and mark_omission:
+                    if stripped_count and replace_announcement:
                         # A surviving "Image loaded: x.png" tells the model it
                         # saw the image. Replace that line with the omission
                         # marker instead of keeping both: #8629 asks for the
                         # success text to be replaced, not announced beside.
+                        # Only the modalities actually removed from this
+                        # result own those lines: stripping audio must leave
+                        # the image's "Image loaded: ..." alone.
+                        stripped_kinds: set[str] = set()
+                        for item in removed:
+                            if _is_audio_block(item):
+                                stripped_kinds.add("audio")
+                            elif _is_video_block(item):
+                                stripped_kinds.add("video")
+                            elif not _is_document_block(item):
+                                stripped_kinds.add("image")
+                        tool_name = _get(block, "name")
                         marker = omitted_media_marker(filtered)
                         marked: list[Any] = []
                         replaced_announcement = False
                         for item in filtered:
-                            if _is_media_loaded_announcement(item):
+                            kind = _media_loaded_announcement_kind(
+                                tool_name,
+                                item,
+                            )
+                            if kind is not None and kind in stripped_kinds:
                                 if not replaced_announcement:
                                     marked.append(marker)
                                     replaced_announcement = True
                                 continue
                             marked.append(item)
-                        if not replaced_announcement:
+                        if not replaced_announcement and mark_omission:
                             marked.append(marker)
                         replacement = marked
                 elif stripped_count:

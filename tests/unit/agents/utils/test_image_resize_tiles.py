@@ -53,6 +53,26 @@ def test_tiles_a_tall_screenshot() -> None:
         assert height <= 1568
 
 
+def test_narrows_a_wide_page_before_applying_the_tile_cap() -> None:
+    """2540x18410 needs 13 tiles raw and 8 after the width is reduced.
+
+    The cap was checked before the width reduction, so this page fell back
+    to one 216x1568 image even though narrowing preserves readability and
+    fits the eight-tile cap.
+    """
+    raw = _png(2540, 18410)
+
+    tiles = tile_image_bytes(raw, "image/png", max_side=1568, max_bytes=0)
+
+    assert tiles is not None
+    assert len(tiles) == 8
+    for payload, media_type in tiles:
+        assert media_type == "image/png"
+        width, height = _size_of(payload)
+        assert width == 1568
+        assert height <= 1568
+
+
 def test_does_not_tile_a_square_image() -> None:
     raw = _png(2000, 2000)
 

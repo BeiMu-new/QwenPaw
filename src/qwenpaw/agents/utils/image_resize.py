@@ -306,7 +306,12 @@ def tile_image_bytes(
                 if long_side > max_side
                 else 1
             )
-            if count < 2 or count > _TILE_MAX_COUNT:
+            # Narrowing a vertical image to the side limit shortens it too, so
+            # the raw count can exceed the cap while the post-narrowing count
+            # fits: 2540x18410 at 1568 looks like 13 tiles before the width is
+            # reduced and 8 after. Reject only when narrowing cannot help.
+            will_narrow = height >= width and width > max_side
+            if count < 2 or (count > _TILE_MAX_COUNT and not will_narrow):
                 return None
 
             opened.load()
@@ -330,9 +335,14 @@ def tile_image_bytes(
                 if long_side > max_side
                 else 1
             )
-            if step <= 0 or count < 2 or count > _TILE_MAX_COUNT:
-                return None
             vertical = height >= width
+            will_narrow = vertical and width > max_side
+            if (
+                step <= 0
+                or count < 2
+                or (count > _TILE_MAX_COUNT and not will_narrow)
+            ):
+                return None
             if vertical and width > max_side:
                 # Cutting only the long side leaves every tile as wide as the
                 # source, which can exceed the provider's side limit on its

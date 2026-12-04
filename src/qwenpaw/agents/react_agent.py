@@ -44,7 +44,7 @@ from .utils.context_stats import estimate_context_tokens
 from .utils.estimate_token_counter import EstimatedTokenCounter
 from .utils.message_request_normalizer import (
     _is_media_block,
-    _is_media_loaded_announcement,
+    _media_loaded_announcement_kind,
     mark_media_omitted_after_overflow,
     omitted_media_marker,
 )
@@ -2618,10 +2618,21 @@ class QwenPawAgent(Agent):
                                 # #8629 asks for the success text to be
                                 # replaced, not announced beside.
                                 marker = omitted_media_marker(filtered)
+                                tool_name = (
+                                    block.get("name")
+                                    if isinstance(block, dict)
+                                    else getattr(block, "name", None)
+                                )
                                 marked: list[Any] = []
                                 replaced_announcement = False
                                 for item in filtered:
-                                    if _is_media_loaded_announcement(item):
+                                    if (
+                                        _media_loaded_announcement_kind(
+                                            tool_name,
+                                            item,
+                                        )
+                                        is not None
+                                    ):
                                         if not replaced_announcement:
                                             marked.append(marker)
                                             replaced_announcement = True

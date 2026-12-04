@@ -359,6 +359,33 @@ class TestStripMediaBlocksFromMemory:
         assert "Image loaded: photo.png" not in texts, texts
         assert MEDIA_UNSUPPORTED_PLACEHOLDER in texts, texts
 
+    def test_a_third_party_lookalike_survives_in_memory_strip(self):
+        """The in-memory fallback must also key on the owning tool.
+
+        A third-party OCR tool returns an image plus "Image loaded: scan.png;
+        OCR result: 42". That text is not view_image's announcement, so the
+        media may go but the result has to stay.
+        """
+        text = "Image loaded: scan.png; OCR result: 42"
+        tool_result = ToolResultBlock(
+            id="t1",
+            name="third_party_ocr",
+            state=ToolResultState.SUCCESS,
+            output="seed",
+        )
+        tool_result.output = [
+            TextBlock(type="text", text=text),
+            {"type": "image", "source": {"media_type": "image/png"}},
+        ]
+        msg = _msg_with([tool_result])
+        agent = _agent_with_context([msg])
+
+        removed = agent._strip_media_blocks_from_memory()
+
+        assert removed == 1
+        texts = [getattr(item, "text", None) for item in tool_result.output]
+        assert text in texts, texts
+
     def test_a_fallback_hint_is_not_mistaken_for_a_loaded_announcement(self):
         """The multimodal hint occupies the same slot but is not a success line.
 
