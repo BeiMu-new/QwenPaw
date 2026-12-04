@@ -726,6 +726,18 @@ describe("protected inline boundaries through ChatMarkdown", () => {
     expect(app.container.textContent ?? "").toContain("**键。**值");
   });
 
+  it.each(["<kbd />", "<kbd/>"])(
+    "treats a non-void self-closing %s as an opening tag",
+    (opening) => {
+      // HTML is not XML: the slash does not close `<kbd>`, so the browser
+      // still treats the following emphasis as element content.
+      const content = `${opening}**甲。**乙</kbd>`;
+      const app = render(<ChatMarkdown content={content} allowHtml />);
+      expect(strongTexts(app.container)).toEqual([]);
+      expect(app.container.textContent ?? "").toContain("**甲。**乙");
+    },
+  );
+
   it("does not count brackets inside a complete code span", () => {
     // `[` is codespan content, not document syntax. Counting it made the
     // bracket balance look broken and kept `**甲 [`。**乙` literal.

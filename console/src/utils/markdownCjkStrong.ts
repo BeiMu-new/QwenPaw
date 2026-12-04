@@ -326,8 +326,11 @@ function rewriteInline(tokens: Token[]): boolean {
         if (at >= 0) stack.length = at;
         continue;
       }
-      const opening = /^<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>$/.exec(raw);
-      if (!opening || /\/\s*>$/.test(raw)) continue;
+      // HTML is not XML: a slash before `>` does not close a non-void element.
+      // `<kbd />` is still an opening tag in the browser, so it must push;
+      // only genuine void elements (`<br>`, `<img>`, …) are skipped here.
+      const opening = /^<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?\/?>$/.exec(raw);
+      if (!opening) continue;
       const name = opening[1].toLowerCase();
       if (!VOID_HTML.has(name)) stack.push(name);
     }
