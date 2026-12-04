@@ -72,6 +72,30 @@ const executedPluginIds = new Set<string>();
 const pendingImports = new Map<string, number>();
 
 /**
+ * Which load generation each plugin is on.
+ *
+ * The catalog cannot tell two builds apart when a reinstall keeps the manifest
+ * version and the entry path. A forced reload therefore bumps this counter,
+ * and every load refuses to import once the counter has moved past the value
+ * it captured — regardless of what the catalog records say.
+ */
+const loadGenerations = new Map<string, number>();
+
+function bumpLoadGeneration(pluginId: string): number {
+  const next = (loadGenerations.get(pluginId) ?? 0) + 1;
+  loadGenerations.set(pluginId, next);
+  return next;
+}
+
+function isLoadGenerationCurrent(
+  pluginId: string,
+  generation: number | undefined,
+): boolean {
+  if (generation === undefined) return true;
+  return (loadGenerations.get(pluginId) ?? 0) === generation;
+}
+
+/**
  * Which import wrote each plugin's declaration, by identity rather than value.
  *
  * Two builds can declare the same version and capabilities; comparing the
@@ -99,6 +123,25 @@ function dropRuntime(pluginId: string): void {
   // that reloads later installs the declaration of whatever it evaluates.
   clearPluginSdkDeclaration(pluginId);
   declarationOwners.delete(pluginId);
+}
+
+/**
+ * Stop a plugin the backend has disabled or uninstalled.
+ *
+ * The settings UI used to call `removePluginRuntime` directly, which left the
+ * loader's "this plugin ran" bookkeeping and the SDK declaration in place. The
+ * next catalog then kept the declaration alive (`executedPluginIds` is its
+ * `keep` list), so a late `overrideTokens()` still passed the capability gate.
+ * This is the one teardown every disable, uninstall, and catalog-driven
+ * removal goes through.
+ *
+ * The generation bump also invalidates a startup load that has already fetched
+ * this plugin's entry but not yet imported it: the backend has confirmed the
+ * plugin is off, so its script must not run and register a page afterwards.
+ */
+export function unloadPluginRuntime(pluginId: string): void {
+  bumpLoadGeneration(pluginId);
+  dropRuntime(pluginId);
 }
 /**
  * The newest catalog snapshot, by plugin ID. Only the newest list request may
@@ -181,20 +224,27 @@ function watchChanges(): void {
   if (stopChanges) return;
   const reconcile = () => {
     harnessRegistry.invalidateCatalog();
-    void refreshHarnessCatalog()
-      .then(async () => {
-        const pending = new Set<string>();
-        for (const row of harnessRegistry.getSnapshot()) {
-          if (!row.plugin_id) continue;
-          if (row.status !== "available") dropRuntime(row.plugin_id);
-          else if (!harnessRegistry.getSettings(row.id))
-            pending.add(row.plugin_id);
-        }
-        await Promise.allSettled([...pending].map(reloadFrontendPlugin));
-      })
-      .catch((error) =>
-        console.warn("[PluginLoader] catalog refresh failed:", error),
-      );
+    void (async () => {
+      await refreshHarnessCatalog().catch(() => {});
+      // A change event is the backend telling this tab that a plugin was
+      // enabled, disabled, installed, or uninstalled. Reading the list is what
+      // turns that notification into a decision the loader can act on: a
+      // disable has to invalidate an entry that is already in flight and, for
+      // a plugin that is running, go through the same teardown as the settings
+      // UI. Without this, only the tab that performed the change learned about
+      // it, and another tab's pending script could still register the page.
+      await fetchCatalog().catch(() => {});
+      const pending = new Set<string>();
+      for (const row of harnessRegistry.getSnapshot()) {
+        if (!row.plugin_id) continue;
+        if (row.status !== "available") dropRuntime(row.plugin_id);
+        else if (!harnessRegistry.getSettings(row.id))
+          pending.add(row.plugin_id);
+      }
+      await Promise.allSettled([...pending].map(reloadFrontendPlugin));
+    })().catch((error) =>
+      console.warn("[PluginLoader] catalog refresh failed:", error),
+    );
   };
   const stopPlugins = subscribeToPluginChanges(reconcile);
   window.addEventListener("qwenpaw:auth-changed", reconcile);
@@ -266,9 +316,15 @@ async function fetchCatalog(expectedEpoch?: number): Promise<PluginCatalog> {
       // adopting the incoming one early made a failed reload answer capability
       // checks as its replacement. `executePluginScript` installs the new
       // declaration when the new build is about to be evaluated.
+      //
+      // A disabled plugin is never about to run, so it gets no declaration
+      // either: seeding one would let a leftover script answer capability
+      // checks for a plugin the catalog has already switched off.
       const seeded = plugins.filter(
         (plugin) =>
-          !executedPluginIds.has(plugin.id) && !pendingImports.has(plugin.id),
+          isRunnableRecord(plugin) &&
+          !executedPluginIds.has(plugin.id) &&
+          !pendingImports.has(plugin.id),
       );
       replacePluginSdkDeclarations(
         seeded.map((plugin) => ({
@@ -287,6 +343,28 @@ async function fetchCatalog(expectedEpoch?: number): Promise<PluginCatalog> {
       for (const plugin of plugins) {
         latestRecords.set(plugin.id, plugin);
       }
+      // An accepted list is the backend's confirmation. A plugin it marks as
+      // disabled, or that no longer has a frontend entry, must stop now — even
+      // when its entry script was fetched earlier and is still waiting to be
+      // imported. The generation bump is what refuses that pending import; a
+      // plugin that already ran is torn down through the same path the
+      // settings UI uses, so its SDK declaration and overrides go with it.
+      //
+      // Absence is different from an explicit "off": a list can briefly omit a
+      // plugin that is still running (a failed validation, a swap window), and
+      // that alone must not remove a runtime.
+      for (const plugin of plugins) {
+        if (isRunnableRecord(plugin)) continue;
+        bumpLoadGeneration(plugin.id);
+        if (
+          executedPluginIds.has(plugin.id) &&
+          (plugin.enabled === false ||
+            plugin.status === "disabled" ||
+            !plugin.frontend_entry)
+        ) {
+          dropRuntime(plugin.id);
+        }
+      }
       // The snapshot is now the reference every later load compares against.
       acceptedCatalogRequestId = requestId;
     }
@@ -301,13 +379,23 @@ export async function fetchFrontendPlugins(): Promise<PluginCatalog> {
   return fetchCatalog();
 }
 
+/**
+ * Whether a catalog record describes a plugin that may run at all.
+ *
+ * Kept free of the harness snapshot: this is the part a list alone can decide,
+ * and a list refresh uses it to stop plugins the backend has switched off
+ * before the harness catalog is refreshed.
+ */
+function isRunnableRecord(plugin: FrontendPluginInfo): boolean {
+  return (
+    !!plugin.frontend_entry &&
+    plugin.enabled !== false &&
+    (plugin.status === undefined || plugin.status === "active")
+  );
+}
+
 function canExecute(plugin: FrontendPluginInfo): boolean {
-  if (
-    !plugin.frontend_entry ||
-    plugin.enabled === false ||
-    (plugin.status !== undefined && plugin.status !== "active")
-  )
-    return false;
+  if (!isRunnableRecord(plugin)) return false;
   const catalog = harnessRegistry.getSnapshot();
   const declared =
     plugin.harnesses ??
@@ -382,6 +470,8 @@ async function executePluginScript(
   plugin: FrontendPluginInfo,
   options: {
     force?: boolean;
+    /** Load generation captured by the caller; see `loadGenerations`. */
+    generation?: number;
     /** Called once this attempt has removed the previous runtime. */
     onRuntimeDropped?: () => void;
   } = {},
@@ -399,9 +489,17 @@ async function executePluginScript(
   }
 
   const source = await response.text();
+  // A newer load of the same id — a reinstall that kept the version and entry
+  // path, or a disable that has already been confirmed — owns the runtime now.
+  // Importing here would run the old build after (or instead of) the new one.
+  if (!isLoadGenerationCurrent(plugin.id, options.generation)) return false;
   // Every startup, PawApp install, and reload evaluates through here.
   // Keep availability checks after this await: preparation can be slow.
   await loadHostUiDependencies();
+  // The dependency load can take long enough for the plugin to be disabled or
+  // replaced in the meantime. Check again, still before the import: a script
+  // that runs here registers a page the backend has already removed.
+  if (!isLoadGenerationCurrent(plugin.id, options.generation)) return false;
   // Refuse a record the catalog has moved past, before the import rather than
   // after it: importing it now would evaluate an old entry after the new one,
   // and a list that only refreshed the registry would leave that old entry
@@ -523,6 +621,10 @@ export async function loadAllPlugins(): Promise<PluginLoadSummary> {
     .filter((plugin) => !(superseded && executedPluginIds.has(plugin.id)));
   const results = await Promise.allSettled(
     loadable.map(async (plugin) => {
+      // The generation this startup load is working from. A forced reload that
+      // starts while this entry is in flight bumps it, and this attempt must
+      // then step aside instead of importing the old build.
+      const generation = loadGenerations.get(plugin.id) ?? 0;
       // A reload of this id may still be running. Its record is newer than the
       // one here, and its id is not in `executedPluginIds` until it finishes,
       // so the filter above cannot see it. Join that reload instead of running
@@ -532,12 +634,17 @@ export async function loadAllPlugins(): Promise<PluginLoadSummary> {
         await inFlight;
         return;
       }
-      if (await executePluginScript(plugin)) return;
+      if (await executePluginScript(plugin, { generation })) return;
       // The record went stale while its script was in flight, so that script
       // was not evaluated. Install the newest one instead: a reload that has
       // already finished is visible in `executedPluginIds`, one that is still
-      // running is joined by `ensureFrontendPlugin`.
-      if (!executedPluginIds.has(plugin.id)) {
+      // running is joined by `ensureFrontendPlugin`. When the generation moved
+      // instead, a newer load already owns this plugin; starting one here
+      // would race it and could run the entry twice.
+      if (
+        !executedPluginIds.has(plugin.id) &&
+        (loadGenerations.get(plugin.id) ?? 0) === generation
+      ) {
         await ensureFrontendPlugin(plugin.id);
       }
     }),
@@ -561,8 +668,18 @@ function loadFrontendPlugin(
   options: LoadPluginOptions = {},
 ): Promise<void> {
   watchChanges();
+  // A forced reload supersedes every load of this id that is still in flight,
+  // including one that has already fetched its entry script. The bump must
+  // happen before the pending check: a load waiting on `loadingPlugins` would
+  // otherwise import the old build before this call got a chance to start.
+  if (options.force) bumpLoadGeneration(pluginId);
   const pending = loadingPlugins.get(pluginId);
-  if (pending) return pending;
+  if (pending) {
+    if (!options.force) return pending;
+    return pending
+      .catch(() => {})
+      .then(() => loadFrontendPlugin(pluginId, options));
+  }
   const registered = () =>
     routeRegistry
       .snapshot()
@@ -577,6 +694,10 @@ function loadFrontendPlugin(
     return Promise.resolve();
   }
 
+  // Capture the generation synchronously, next to the request epoch: a force
+  // reload that starts while this promise is awaiting the catalog must make
+  // this attempt step aside before it imports.
+  const generation = loadGenerations.get(pluginId) ?? 0;
   // Read the generation now, synchronously: this promise may not start until
   // after a reset, and reading it inside would pick up the new generation and
   // let a stale caller advance the request counter.
@@ -654,6 +775,7 @@ function loadFrontendPlugin(
       }
       let executed = await executePluginScript(plugin, {
         force: options.force,
+        generation,
         onRuntimeDropped,
       });
       if (!executed) {
@@ -689,6 +811,7 @@ function loadFrontendPlugin(
         }
         executed = await executePluginScript(settled, {
           force: options.force,
+          generation,
           onRuntimeDropped,
         });
         if (!executed) {
@@ -739,15 +862,24 @@ export function loadPawApp(
 
 /** Force reload an installed PawApp after an update. */
 export function reloadPawApp(appId: string, entryPage?: string): Promise<void> {
+  // Supersede any load that is still fetching this app's entry, before this
+  // reload waits for it. Waiting first let the old build import and register
+  // its page just before the replacement ran.
+  bumpLoadGeneration(appId);
   const pending = loadingPlugins.get(appId);
   if (pending) {
-    return pending.then(() =>
-      loadFrontendPlugin(appId, {
-        expectedType: "app",
-        entryPage,
-        force: true,
-      }),
-    );
+    // The bump above makes this load step aside, and it may now reject as
+    // superseded. Wait for it to unwind either way: its failure is not this
+    // reload's failure.
+    return pending
+      .catch(() => {})
+      .then(() =>
+        loadFrontendPlugin(appId, {
+          expectedType: "app",
+          entryPage,
+          force: true,
+        }),
+      );
   }
   return loadFrontendPlugin(appId, {
     expectedType: "app",
@@ -763,6 +895,11 @@ export function ensureFrontendPlugin(pluginId: string): Promise<void> {
 
 /** Reload a frontend plugin after installation or update. */
 export function reloadFrontendPlugin(pluginId: string): Promise<boolean> {
+  // A reinstall can keep both the manifest version and the entry path, so the
+  // catalog cannot tell the builds apart. Bumping the generation here is what
+  // makes an in-flight load of the previous build step aside; without it that
+  // load imported after the new one and the old page came back.
+  bumpLoadGeneration(pluginId);
   const pending = loadingPlugins.get(pluginId);
   if (pending) {
     return pending
@@ -805,6 +942,7 @@ export function resetPawAppLoaderForTests(): void {
   loadingPlugins.clear();
   executedPluginIds.clear();
   pendingImports.clear();
+  loadGenerations.clear();
   declarationOwners.clear();
   latestRecords.clear();
   stopChanges?.();
