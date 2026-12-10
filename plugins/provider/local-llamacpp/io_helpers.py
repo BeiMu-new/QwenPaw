@@ -444,6 +444,25 @@ def process_started_at(pid):
         return None
 
 
+def process_server_token(pid):
+    """Return the server nonce in *pid*'s environment, or ``None``.
+
+    A creation time is quantised to one Linux clock tick, so two processes that
+    reused a pid inside the same tick can carry the same timestamp. The nonce
+    is written into the server's environment by this backend and is not
+    inherited by an unrelated process that merely reused the number.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        process = psutil.Process(pid)
+        return process.environ().get("QWENPAW_LLAMA_SERVER_TOKEN")
+    except (psutil.Error, OSError):
+        return None
+
+
 def has_stable_process_reference():
     """Say whether this host *offers* a reference bound to a process object.
 

@@ -26,6 +26,7 @@ from .io_helpers import (
     has_stable_process_reference,
     open_process_reference,
     pid_is_alive,
+    process_server_token,
     process_started_at,
     run_io,
     server_owns_port,
@@ -58,6 +59,16 @@ from .runtime_release import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class RecordedServerUnverified(RuntimeError):
+    """The record names a live server whose ownership cannot be established.
+
+    This is deliberately an error instead of a silent "not ours": starting a
+    second server and overwriting the record would leave the first process
+    holding memory with nothing left to find it. The record is preserved so the
+    next attempt can verify it again.
+    """
 
 
 class LlamaCppBackend(BinaryDownloads):
@@ -100,6 +111,10 @@ class LlamaCppBackend(BinaryDownloads):
         # Holding the descriptor from adoption makes the signal address the
         # process that was verified.
         self._adopted_pidfd: int | None = None
+        # A per-launch nonce stored in the child environment and in the record.
+        # It identifies this server even when a pid was reused inside one
+        # creation-time tick.
+        self._server_token: str | None = None
         self._server_transitioning = False
         self._progress = DownloadProgressTracker()
         self._download_controller = ProcessDownloadController(
@@ -347,6 +362,20 @@ class LlamaCppBackend(BinaryDownloads):
         if adopted is not None:
             return adopted
 
+        # Validate a target port that differs from the recorded one before
+        # stopping anything. Stopping the old server first and only then
+        # discovering that the requested port is taken leaves the user with
+        # neither the old server nor a new one.
+        recorded = self._read_server_record()
+        recorded_port = recorded.get("port") if recorded else None
+        prevalidated_port = None
+        if (
+            port is not None
+            and recorded_port is not None
+            and port != recorded_port
+        ):
+            prevalidated_port = self._resolve_server_port(port)
+
         # Stop whatever this backend is actually serving, whether it was
         # started in this process (`_server_process`) or adopted from an earlier
         # one (`_adopted_pid`). Only checking `_server_process` left an adopted
@@ -371,7 +400,7 @@ class LlamaCppBackend(BinaryDownloads):
             # A previous run's server is not in this backend's _server_process
             # or _adopted_pid; the record is the only place that names it. Stop
             # it before the new start overwrites that record.
-            await self._stop_recorded_server_if_present()
+            await self._stop_recorded_server_if_present(before_restart)
 
         # Nothing is serving now. Drop any adopted identity (and its pidfd)
         # left behind by a server that exited on its own, so the new start
@@ -380,13 +409,20 @@ class LlamaCppBackend(BinaryDownloads):
 
         self._server_transitioning = True
         try:
-            port = self._resolve_server_port(port)
+            port = (
+                prevalidated_port
+                if prevalidated_port is not None
+                else self._resolve_server_port(port)
+            )
+            server_token = uuid.uuid4().hex
+            self._server_token = server_token
             process = await self._create_server_process(
                 resolved_model_path=resolved_model_path,
                 resolved_mmproj_path=resolved_mmproj_path,
                 model_name=model_name,
                 port=port,
                 max_context_length=max_context_length,
+                server_token=server_token,
             )
 
             self._server_process = process
@@ -411,6 +447,7 @@ class LlamaCppBackend(BinaryDownloads):
                     process_started_at,
                     process.pid,
                 ),
+                server_token=server_token,
             )
         except BaseException:
             await self.shutdown_server()
@@ -502,6 +539,7 @@ class LlamaCppBackend(BinaryDownloads):
         model_name: str,
         port: int,
         max_context_length: int | None,
+        server_token: str | None = None,
     ) -> subprocess.Popen:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         command = [
@@ -567,11 +605,15 @@ class LlamaCppBackend(BinaryDownloads):
         )
 
         async def launch():
+            environment = os.environ.copy()
+            if server_token is not None:
+                environment["QWENPAW_LLAMA_SERVER_TOKEN"] = server_token
             process = await asyncio.to_thread(
                 subprocess.Popen,
                 command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                env=environment,
                 **process_options(),
             )
             # Bind the server to this process before anything can wait on it:
@@ -922,6 +964,7 @@ class LlamaCppBackend(BinaryDownloads):
         model_name: str,
         model_path: Path,
         process_created_at: float | None = None,
+        server_token: str | None = None,
     ) -> None:
         """Record the running server so a later start can adopt it.
 
@@ -940,6 +983,7 @@ class LlamaCppBackend(BinaryDownloads):
             "model_path": str(model_path),
             "started_at": datetime.now(timezone.utc).isoformat(),
             "process_created_at": process_created_at,
+            "server_token": server_token,
         }
         temporary = self.server_record_path.with_suffix(".json.tmp")
         temporary.write_text(
@@ -1022,17 +1066,18 @@ class LlamaCppBackend(BinaryDownloads):
 
         created_at = await run_io(process_started_at, pid)
         if created_at is None:
-            # Without a creation time, a reused pid cannot be told apart from
-            # the server this record describes.
-            return None
+            # A live pid whose creation time cannot be read may still be the
+            # recorded server. "Cannot check" is not "not ours".
+            raise RecordedServerUnverified(
+                f"cannot read the creation time of recorded pid {pid}",
+            )
         recorded_created_at = record.get("process_created_at")
         if not isinstance(recorded_created_at, (int, float)):
-            # Records written before the creation time was stored only carry
-            # the time the file was written, which trails the real start by
-            # however long the server took to load. That number cannot tell a
-            # reused pid from the server it describes, so such a record is not
-            # adoption evidence at all.
-            return None
+            # Records written before the creation time was stored cannot tell
+            # a reused pid from the server they describe. Refuse to guess.
+            raise RecordedServerUnverified(
+                f"record for pid {pid} has no process creation time",
+            )
         if (
             abs(created_at - recorded_created_at)
             > self._PID_START_IDENTITY_SECONDS
@@ -1042,8 +1087,22 @@ class LlamaCppBackend(BinaryDownloads):
         # The port must belong to the recorded process, not merely to *some*
         # server that happens to answer with the same model name.
         owned = await run_io(server_owns_port, port, pid)
-        if owned is not True:
+        if owned is None:
+            raise RecordedServerUnverified(
+                f"cannot verify whether pid {pid} owns port {port}",
+            )
+        if owned is False:
             return None
+
+        recorded_token = record.get("server_token")
+        if isinstance(recorded_token, str) and recorded_token:
+            current_token = await run_io(process_server_token, pid)
+            if current_token is None:
+                raise RecordedServerUnverified(
+                    f"cannot read the server token of pid {pid}",
+                )
+            if current_token != recorded_token:
+                return None
 
         return created_at
 
@@ -1097,14 +1156,19 @@ class LlamaCppBackend(BinaryDownloads):
         )
         return verified is not None
 
-    async def _stop_recorded_server_if_present(self) -> None:
+    async def _stop_recorded_server_if_present(
+        self,
+        before_restart: Callable[[int], None] | None = None,
+    ) -> None:
         """Stop the server named by the record before the record is replaced.
 
         A model or port change makes adoption return ``None``. The new backend
         then has neither a ``Popen`` nor an adopted pid, so the old server would
         keep its memory while the only record naming it is overwritten by the
         new start. Only a process that still owns the recorded port and matches
-        the recorded creation time is touched.
+        the recorded creation time is touched. ``before_restart`` runs before
+        the signal so the caller's replacement veto cannot be bypassed just
+        because the process was found through the record.
         """
         record = self._read_server_record()
         if record is None:
@@ -1113,6 +1177,8 @@ class LlamaCppBackend(BinaryDownloads):
         if created_at is None:
             return
         pid = record["pid"]
+        if before_restart is not None:
+            before_restart(pid)
         pidfd = None
         if os.name != "nt":
             pidfd = open_process_reference(pid)
@@ -1198,6 +1264,7 @@ class LlamaCppBackend(BinaryDownloads):
         self._adopted_pidfd = adopted_pidfd
         self._server_port = record["port"]
         self._server_model_name = model_name
+        self._server_token = record.get("server_token")
         self._server_process = None
         # Adopted without a Popen, so bind it to the job by pid: otherwise the
         # server we just claimed sits outside the job and outlives the next
@@ -1351,6 +1418,7 @@ class LlamaCppBackend(BinaryDownloads):
         """Drop the adopted identity and the descriptor held for it."""
         self._adopted_pid = None
         self._adopted_started_at = None
+        self._server_token = None
         close_process_reference(self._adopted_pidfd)
         self._adopted_pidfd = None
 

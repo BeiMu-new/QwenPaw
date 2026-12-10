@@ -1144,7 +1144,7 @@ async def test_setup_server_uses_popen_without_asyncio_subprocess(
     downloader = _build_downloader(monkeypatch)
     model_path = tmp_path / "demo.gguf"
     model_path.write_text("gguf")
-    start_calls: list[tuple[list[str], dict[str, object]]] = []
+    start_calls: list[tuple[list[str], dict[str, Any]]] = []
 
     class _FakeAsyncStdout:
         def close(self):
@@ -1211,29 +1211,26 @@ async def test_setup_server_uses_popen_without_asyncio_subprocess(
         "model_name": "demo-model",
         "pid": 2468,
     }
-    assert start_calls == [
-        (
-            [
-                str(downloader.executable),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(setup_result.port),
-                "--model",
-                str(model_path.resolve()),
-                "--alias",
-                "demo-model",
-                "--log-file",
-                str(downloader.log_dir / "llama-server.log"),
-                "--gpu-layers",
-                "auto",
-            ],
-            {
-                "stdout": downloader_module.asyncio.subprocess.PIPE,
-                "stderr": downloader_module.asyncio.subprocess.STDOUT,
-            },
-        ),
+    assert len(start_calls) == 1
+    command, options = start_calls[0]
+    assert command == [
+        str(downloader.executable),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(setup_result.port),
+        "--model",
+        str(model_path.resolve()),
+        "--alias",
+        "demo-model",
+        "--log-file",
+        str(downloader.log_dir / "llama-server.log"),
+        "--gpu-layers",
+        "auto",
     ]
+    assert options["stdout"] == downloader_module.asyncio.subprocess.PIPE
+    assert options["stderr"] == downloader_module.asyncio.subprocess.STDOUT
+    assert options["env"]["QWENPAW_LLAMA_SERVER_TOKEN"]
 
 
 def test_resolve_model_file_returns_single_model_path(
@@ -2025,7 +2022,15 @@ class _FakeProbeClient:
         )
 
 
-def _record(backend, *, pid, port, model_name, model_path):
+def _record(
+    backend,
+    *,
+    pid,
+    port,
+    model_name,
+    model_path,
+    server_token="token",
+):
     backend.run_dir.mkdir(parents=True, exist_ok=True)
     backend.server_record_path.write_text(
         __import__("json").dumps(
@@ -2039,6 +2044,7 @@ def _record(backend, *, pid, port, model_name, model_path):
                 # that only carries the write time is not adoption evidence:
                 # it trails the real start by the model load.
                 "process_created_at": _RECORD_STARTED_AT_EPOCH,
+                "server_token": server_token,
             },
         ),
         encoding="utf-8",
@@ -2055,6 +2061,7 @@ def _trust_record(
     alive=True,
     owns_port=True,
     created_at=None,
+    server_token="token",
 ):
     """Make the recorded pid look like a live server this backend owns.
 
@@ -2073,6 +2080,11 @@ def _trust_record(
         lambda *_args, **_kwargs: (
             _RECORD_STARTED_AT_EPOCH if created_at is None else created_at
         ),
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "process_server_token",
+        lambda *_args, **_kwargs: server_token,
     )
     monkeypatch.setattr(
         downloader_module,
@@ -2277,6 +2289,186 @@ async def test_setup_stops_a_recorded_server_on_a_different_port(
     assert result.port == 51001
     assert spawned
     assert stopped == [4321], "the old port's server must be stopped first"
+
+
+async def test_setup_refuses_when_port_ownership_cannot_be_verified(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Cannot verify is not the same as verified absent.
+
+    If psutil is missing or cannot enumerate the process's sockets, starting a
+    second server and overwriting the record would strand the first one. The
+    record must stay and the start must stop.
+    """
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch, owns_port=None)
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    spawned = []
+
+    async def create(**_kwargs):
+        spawned.append(True)
+        return _FakeServerProcess()
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+
+    with pytest.raises(RuntimeError, match="cannot verify whether"):
+        await backend.setup_server(model, "A")
+
+    assert spawned == []
+    assert backend.server_record_path.exists(), "the record must be preserved"
+
+
+async def test_setup_validates_the_new_port_before_stopping_the_record(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A target-port conflict must not first destroy the working old server."""
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    stopped = []
+    monkeypatch.setattr(
+        downloader_module,
+        "stop_server_by_pid",
+        lambda pid, **_kwargs: stopped.append(pid),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    spawned = []
+
+    async def create(**_kwargs):
+        spawned.append(True)
+        return _FakeServerProcess()
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+
+    with pytest.raises(ValueError, match="unavailable"):
+        await backend.setup_server(model, "A", port=51001)
+
+    assert stopped == [], "the old server must survive a rejected target port"
+    assert spawned == []
+    assert backend.server_record_path.exists()
+
+
+async def test_recorded_server_stop_honours_before_restart(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """The caller's replacement veto must cover a record-only server too."""
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    stopped = []
+    monkeypatch.setattr(
+        downloader_module,
+        "stop_server_by_pid",
+        lambda pid, **_kwargs: stopped.append(pid),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module.httpx,
+        "AsyncClient",
+        lambda **_kwargs: _FakeProbeClient(model_ids=["B"]),
+    )
+    spawned = []
+
+    async def create(**_kwargs):
+        spawned.append(True)
+        return _FakeServerProcess()
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+
+    def veto(pid):
+        raise RuntimeError(f"replacement vetoed for {pid}")
+
+    with pytest.raises(RuntimeError, match="replacement vetoed"):
+        await backend.setup_server(model, "A", before_restart=veto)
+
+    assert stopped == []
+    assert spawned == []
+    assert backend.server_record_path.exists()
+
+
+async def test_adoption_rejects_a_same_tick_pid_reuse_by_token(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A same-tick pid reuse has the same creation time but not the nonce."""
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(
+        backend,
+        pid=4321,
+        port=51000,
+        model_name="A",
+        model_path=model,
+        server_token="old",
+    )
+    _trust_record(monkeypatch, server_token="new")
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    spawned = []
+
+    async def create(**_kwargs):
+        spawned.append(True)
+        process = _FakeServerProcess()
+        process.returncode = None
+        return process
+
+    async def ready():
+        return True
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+    monkeypatch.setattr(backend, "server_ready", ready)
+    monkeypatch.setattr(backend, "_resolve_server_port", lambda _port: 51000)
+
+    await backend.setup_server(model, "A")
+
+    assert backend._adopted_pid is None
+    assert spawned, "a same-tick reuse must not be adopted as the old server"
 
 
 async def test_setup_ignores_a_record_whose_port_is_free(
