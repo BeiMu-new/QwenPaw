@@ -26,6 +26,7 @@ from .io_helpers import (
     has_stable_process_reference,
     open_process_reference,
     pid_is_alive,
+    pidfd_is_alive,
     process_server_token,
     process_started_at,
     run_io,
@@ -682,12 +683,22 @@ class LlamaCppBackend(BinaryDownloads):
         started_at = self._adopted_started_at
         if started_at is None:
             return False
+        if (
+            os.name != "nt"
+            and self._adopted_pidfd is not None
+            and not pidfd_is_alive(self._adopted_pidfd)
+        ):
+            return False
         if not pid_is_alive(pid):
             return False
         current = process_started_at(pid)
         if current is None:
             return False
-        return abs(current - started_at) <= self._PID_START_IDENTITY_SECONDS
+        if abs(current - started_at) > self._PID_START_IDENTITY_SECONDS:
+            return False
+        if self._server_token is not None:
+            return process_server_token(pid) == self._server_token
+        return True
 
     def shutdown_server_sync(self) -> None:
         """Best-effort synchronous cleanup for shutdown and atexit paths."""

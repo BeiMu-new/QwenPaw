@@ -2899,6 +2899,46 @@ def test_windows_stop_skips_a_handle_from_another_process(
     os.name == "nt",
     reason="pidfd path is POSIX-only",
 )
+def test_status_rejects_a_same_tick_reuse_when_pidfd_has_exited(
+    monkeypatch,
+) -> None:
+    """A reused pid can keep the creation time; the held pidfd still knows."""
+    backend = _build_downloader(monkeypatch)
+    backend._adopted_pid = 4321
+    backend._adopted_started_at = _RECORD_STARTED_AT_EPOCH
+    backend._adopted_pidfd = 99
+    backend._server_port = 51000
+    backend._server_model_name = "A"
+    backend._server_token = "token"
+    monkeypatch.setattr(
+        downloader_module,
+        "pid_is_alive",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "process_started_at",
+        lambda *_args, **_kwargs: _RECORD_STARTED_AT_EPOCH,
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "process_server_token",
+        lambda *_args, **_kwargs: "token",
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "pidfd_is_alive",
+        lambda *_args, **_kwargs: False,
+    )
+
+    assert backend._adopted_server_is_alive() is False
+    assert backend.get_server_status()["running"] is False
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="pidfd path is POSIX-only",
+)
 async def test_recorded_server_stop_opens_pidfd_before_identity_check(
     monkeypatch,
     tmp_path,

@@ -4,6 +4,7 @@
 import asyncio
 import logging
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -442,6 +443,23 @@ def process_started_at(pid):
         return psutil.Process(pid).create_time()
     except (psutil.Error, OSError):
         return None
+
+
+def pidfd_is_alive(pidfd):
+    """Say whether the process behind *pidfd* is still running.
+
+    A pidfd becomes readable when the process exits. Polling it is bound to
+    the process object opened earlier, so it cannot be fooled by a pid that
+    was reused while the creation-time value stayed the same.
+    """
+    if pidfd is None:
+        return False
+    try:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        return not poller.poll(0)
+    except (OSError, ValueError):
+        return False
 
 
 def process_server_token(pid):
