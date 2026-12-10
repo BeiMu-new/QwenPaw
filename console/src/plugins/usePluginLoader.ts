@@ -241,7 +241,7 @@ function watchChanges(): void {
       const pending = new Set<string>();
       for (const row of harnessRegistry.getSnapshot()) {
         if (!row.plugin_id) continue;
-        if (row.status !== "available") dropRuntime(row.plugin_id);
+        if (row.status !== "available") unloadPluginRuntime(row.plugin_id);
         else if (!harnessRegistry.getSettings(row.id))
           pending.add(row.plugin_id);
       }
