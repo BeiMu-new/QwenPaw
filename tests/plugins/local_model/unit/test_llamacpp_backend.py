@@ -2184,6 +2184,13 @@ async def test_setup_ignores_a_record_for_a_different_model(
         lambda: (True, ""),
     )
     _record(backend, pid=4321, port=51000, model_name="B", model_path=model)
+    _trust_record(monkeypatch)
+    stopped = []
+    monkeypatch.setattr(
+        downloader_module,
+        "stop_server_by_pid",
+        lambda pid, **_kwargs: stopped.append(pid),
+    )
 
     monkeypatch.setattr(
         backend,
@@ -2216,6 +2223,60 @@ async def test_setup_ignores_a_record_for_a_different_model(
     assert result.port == 51001
     assert backend._adopted_pid is None
     assert spawned
+    assert stopped == [4321], "the old model's server must not be left behind"
+
+
+async def test_setup_stops_a_recorded_server_on_a_different_port(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A port change must replace the recorded server, not orphan it.
+
+    Adoption deliberately refuses a record for another port. The new backend
+    then has no Popen and no adopted pid, so without an explicit stop it would
+    start a second server and overwrite the only record naming the first one.
+    """
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(monkeypatch)
+    stopped = []
+    monkeypatch.setattr(
+        downloader_module,
+        "stop_server_by_pid",
+        lambda pid, **_kwargs: stopped.append(pid),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    spawned = []
+
+    async def create(**_kwargs):
+        spawned.append(True)
+        process = _FakeServerProcess()
+        process.returncode = None
+        return process
+
+    async def ready():
+        return True
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+    monkeypatch.setattr(backend, "server_ready", ready)
+    monkeypatch.setattr(backend, "_resolve_server_port", lambda _port: 51001)
+
+    result = await backend.setup_server(model, "A", port=51001)
+
+    assert result.port == 51001
+    assert spawned
+    assert stopped == [4321], "the old port's server must be stopped first"
 
 
 async def test_setup_ignores_a_record_whose_port_is_free(
@@ -2643,6 +2704,30 @@ def test_windows_stop_skips_a_handle_from_another_process(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="handle path is Windows-only")
+def test_windows_stop_skips_a_handle_from_a_later_tick(
+    monkeypatch,
+) -> None:
+    """A 20 ms reuse is a different process, not a clock-rounding artifact."""
+    kernel = mock.MagicMock()
+    kernel.OpenProcess.return_value = 123
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel)
+    monkeypatch.setattr(
+        io_helpers,
+        "_windows_creation_time",
+        lambda *_a, **_k: 1_000_000.0,
+    )
+
+    stop_server_by_pid(
+        4321,
+        kill_timeout=1.0,
+        expected_started_at=1_000_000.0 + 0.02,
+    )
+
+    kernel.TerminateProcess.assert_not_called()
+    kernel.CloseHandle.assert_called_once_with(123)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="handle path is Windows-only")
 def test_windows_stop_terminates_the_process_it_opened() -> None:
     """The handle path must end the process it opened, not a bare pid."""
     proc = subprocess.Popen(
@@ -2688,6 +2773,81 @@ async def test_shutdown_leaves_a_pid_reused_half_a_second_later_alone(
     await backend.shutdown_server()
 
     assert stopped == [], "a half-second reuse must not be stopped"
+
+
+async def test_shutdown_leaves_a_pid_reused_twenty_ms_later_alone(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A 50 ms window spans several Linux ticks; a 20 ms reuse must fail.
+
+    The creation time is quantised to one 10 ms tick. With the old 50 ms
+    tolerance, a process that inherited the pid in a later tick compared equal
+    and could be signalled as if it were the adopted server.
+    """
+    backend = _build_downloader(monkeypatch)
+    backend._adopted_pid = 4321
+    backend._adopted_started_at = _RECORD_STARTED_AT_EPOCH
+    backend._server_port = 51000
+    stopped: list[int] = []
+
+    monkeypatch.setattr(
+        downloader_module,
+        "stop_server_by_pid",
+        lambda pid, **_kwargs: stopped.append(pid),
+    )
+    _trust_record(
+        monkeypatch,
+        created_at=_RECORD_STARTED_AT_EPOCH + 0.02,
+    )
+
+    await backend.shutdown_server()
+
+    assert stopped == [], "a 20 ms reuse must not be stopped"
+
+
+async def test_adoption_rejects_a_recorded_pid_reused_twenty_ms_later(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A record whose pid was reused in a later tick is not adoption evidence."""
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(
+        backend,
+        "check_llamacpp_installation",
+        lambda: (True, ""),
+    )
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    _trust_record(
+        monkeypatch,
+        created_at=_RECORD_STARTED_AT_EPOCH + 0.02,
+    )
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    spawned = []
+
+    async def create(**_kwargs):
+        spawned.append(True)
+        process = _FakeServerProcess()
+        process.returncode = None
+        return process
+
+    async def ready():
+        return True
+
+    monkeypatch.setattr(backend, "_create_server_process", create)
+    monkeypatch.setattr(backend, "server_ready", ready)
+    monkeypatch.setattr(backend, "_resolve_server_port", lambda _port: 51000)
+
+    await backend.setup_server(model, "A")
+
+    assert backend._adopted_pid is None
+    assert spawned, "a reused pid must not be adopted as the old server"
 
 
 async def test_shutdown_leaves_a_recycled_pid_alone(
@@ -2872,6 +3032,31 @@ async def test_switching_models_stops_the_adopted_server(
     assert stopped == [4321], "the adopted server has to be stopped"
     assert backend._adopted_pid is None
     assert backend._server_process is replacement
+
+
+async def test_status_does_not_report_a_reused_adopted_pid_as_running(
+    monkeypatch,
+) -> None:
+    """Liveness of the number is not ownership of the process.
+
+    After the adopted server exits, the pid can belong to another process. The
+    status endpoint must not keep claiming the old model and port are running
+    just because that unrelated process is alive.
+    """
+    backend = _build_downloader(monkeypatch)
+    backend._adopted_pid = 4321
+    backend._adopted_started_at = _RECORD_STARTED_AT_EPOCH
+    backend._server_port = 51000
+    backend._server_model_name = "A"
+    _trust_record(
+        monkeypatch,
+        created_at=_RECORD_STARTED_AT_EPOCH + 0.02,
+    )
+
+    status = backend.get_server_status()
+
+    assert status["running"] is False
+    assert status["pid"] is None
 
 
 async def test_server_ready_accepts_an_adopted_process(monkeypatch) -> None:

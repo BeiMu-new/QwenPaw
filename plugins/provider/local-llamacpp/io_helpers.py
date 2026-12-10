@@ -73,12 +73,12 @@ DOWNLOAD_MONITOR_WAIT_SECONDS = 2.0
 SERVER_GRACE_SECONDS = 5.0
 SERVER_KILL_SECONDS = 3.0
 
-# Two reads of one process's creation time differ only by the clock's
-# resolution (100 ns on Windows, one tick on Linux), so a tight window still
-# admits the same process while refusing a pid that was reused within the
-# second. A loose window is not an identity check: two different processes
-# started 0.5 s apart would compare equal.
-_PID_IDENTITY_SECONDS = 0.05
+# A Linux /proc start time is quantised to one 10 ms clock tick. A 50 ms
+# window spans several ticks, so a pid reused by a process started in a later
+# tick could still compare equal. Keep the tolerance below one tick: it only
+# absorbs float serialisation, and the pidfd/handle remains the authority once
+# a signal is sent.
+_PID_IDENTITY_SECONDS = 0.001
 DOWNLOAD_CLOSE_SECONDS = (
     2 * DOWNLOAD_PROCESS_WAIT_SECONDS + DOWNLOAD_MONITOR_WAIT_SECONDS
 )

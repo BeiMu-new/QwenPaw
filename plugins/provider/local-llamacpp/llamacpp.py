@@ -19,6 +19,7 @@ import httpx
 
 from .io_helpers import (
     SERVER_GRACE_SECONDS,
+    ProcessReferenceUnavailable,
     close_process_reference,
     create_server_job,
     finish,
@@ -66,11 +67,12 @@ class LlamaCppBackend(BinaryDownloads):
     """
 
     _MIN_MACOS_VERSION = (13, 3)
-    # Two reads of one process's creation time agree to within the clock's
-    # resolution, so this only absorbs rounding. A wider window would not be
-    # an identity check: a pid reused by a process started half a second later
-    # would compare equal.
-    _PID_START_IDENTITY_SECONDS = 0.05
+    # A Linux /proc start time is quantised to one 10 ms clock tick. A 50 ms
+    # window spans several ticks, so a pid reused by a process started in a
+    # later tick could still compare equal. Keep the tolerance below one tick:
+    # it only absorbs float serialisation, and the pidfd/handle remains the
+    # authority once a signal is sent.
+    _PID_START_IDENTITY_SECONDS = 0.001
 
     def __init__(self, *, data_dir: Path):
         self.os_name = self._resolve_os_name()
@@ -155,7 +157,7 @@ class LlamaCppBackend(BinaryDownloads):
             running = process.poll() is None
             pid = process.pid if running else None
         elif self._adopted_pid is not None:
-            running = pid_is_alive(self._adopted_pid)
+            running = self._adopted_server_is_alive()
             pid = self._adopted_pid if running else None
         else:
             running = False
@@ -365,6 +367,11 @@ class LlamaCppBackend(BinaryDownloads):
             if before_restart is not None:
                 before_restart(running_pid)
             await self.shutdown_server()
+        else:
+            # A previous run's server is not in this backend's _server_process
+            # or _adopted_pid; the record is the only place that names it. Stop
+            # it before the new start overwrites that record.
+            await self._stop_recorded_server_if_present()
 
         # Nothing is serving now. Drop any adopted identity (and its pidfd)
         # left behind by a server that exited on its own, so the new start
@@ -984,19 +991,16 @@ class LlamaCppBackend(BinaryDownloads):
             return f"{head}. Last lines of {self.server_log_path}:\n{tail}"
         return f"{head}. {self.server_log_path} is empty or unreadable."
 
-    async def _verified_record_creation_time(
+    async def _verified_record_process(
         self,
         record: dict[str, Any],
-        model_name: str,
     ) -> float | None:
         """Return the recorded process's creation time when it is provably ours.
 
-        Six independent facts have to line up. A pid alone proves nothing —
-        the number is reused once its previous holder exits. A listening port
-        alone proves nothing either: any copy of the same model answers there.
-        So the record is believed only when the pid is alive, its creation time
-        is readable and matches the record, the port is owned by that same pid,
-        the health check passes, and the server reports the expected model id.
+        This checks process identity only: the pid is alive, its creation time
+        matches the record, and it owns the recorded port. It deliberately does
+        not require the model name to match: a model switch still has to stop
+        the server named by the old record before it overwrites that record.
 
         ``None`` means "not proven ours". Two checks can fail to answer rather
         than answer "no": the creation time may be unreadable, and the socket
@@ -1004,9 +1008,6 @@ class LlamaCppBackend(BinaryDownloads):
         is accepted — an adopted process is later stopped by pid, and guessing
         there means signalling whatever inherited the number.
         """
-        if record.get("model_name") != model_name:
-            return None
-
         port = record["port"]
         if self._is_port_available(port):
             return None  # nothing is listening there any more
@@ -1044,6 +1045,28 @@ class LlamaCppBackend(BinaryDownloads):
         if owned is not True:
             return None
 
+        return created_at
+
+    async def _verified_record_creation_time(
+        self,
+        record: dict[str, Any],
+        model_name: str,
+    ) -> float | None:
+        """Return the recorded process's creation time when it is this model.
+
+        The process must first pass :meth:`_verified_record_process`; then the
+        health endpoint must answer and report the requested model id. The
+        model check is separate because stopping an old server after a model
+        switch must not depend on the old model being the one we now want.
+        """
+        if record.get("model_name") != model_name:
+            return None
+
+        created_at = await self._verified_record_process(record)
+        if created_at is None:
+            return None
+        port = record["port"]
+
         try:
             async with httpx.AsyncClient(
                 timeout=3.0,
@@ -1073,6 +1096,46 @@ class LlamaCppBackend(BinaryDownloads):
             model_name,
         )
         return verified is not None
+
+    async def _stop_recorded_server_if_present(self) -> None:
+        """Stop the server named by the record before the record is replaced.
+
+        A model or port change makes adoption return ``None``. The new backend
+        then has neither a ``Popen`` nor an adopted pid, so the old server would
+        keep its memory while the only record naming it is overwritten by the
+        new start. Only a process that still owns the recorded port and matches
+        the recorded creation time is touched.
+        """
+        record = self._read_server_record()
+        if record is None:
+            return
+        created_at = await self._verified_record_process(record)
+        if created_at is None:
+            return
+        pid = record["pid"]
+        pidfd = None
+        if os.name != "nt":
+            pidfd = open_process_reference(pid)
+            if pidfd is None:
+                raise ProcessReferenceUnavailable(
+                    f"cannot stop pid {pid}: no pidfd is available on this host",
+                )
+        try:
+            await run_io(
+                stop_server_by_pid,
+                pid,
+                expected_started_at=created_at,
+                pidfd=pidfd,
+            )
+        finally:
+            close_process_reference(pidfd)
+        self._clear_server_record()
+        logger.info(
+            "Stopped the recorded llama.cpp server pid %s on port %s "
+            "before starting a new model",
+            pid,
+            record["port"],
+        )
 
     async def _try_adopt_recorded_server(
         self,
