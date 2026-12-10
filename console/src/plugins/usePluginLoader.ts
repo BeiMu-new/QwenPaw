@@ -89,6 +89,16 @@ const pendingImports = new Map<string, number>();
  */
 const loadGenerations = new Map<string, number>();
 
+/**
+ * Plugins whose unavailability was explicitly confirmed, rather than merely
+ * absent from a list.
+ *
+ * `latestRecords` can still hold the pre-disable record while the refresh is
+ * in flight. An entry that finishes importing in that window must use this
+ * marker, not that stale record, to know the teardown was authoritative.
+ */
+const confirmedUnavailable = new Set<string>();
+
 function bumpLoadGeneration(pluginId: string): number {
   const next = (loadGenerations.get(pluginId) ?? 0) + 1;
   loadGenerations.set(pluginId, next);
@@ -148,6 +158,7 @@ function dropRuntime(pluginId: string): void {
  * plugin is off, so its script must not run and register a page afterwards.
  */
 export function unloadPluginRuntime(pluginId: string): void {
+  confirmedUnavailable.add(pluginId);
   bumpLoadGeneration(pluginId);
   dropRuntime(pluginId);
 }
@@ -249,6 +260,10 @@ async function stopDisabledPlugin(pluginId: string): Promise<void> {
       const status = await fetchPluginStatus(pluginId);
       if (!status.enabled || status.status === "disabled") {
         unloadPluginRuntime(pluginId);
+      } else {
+        // A stale notice or a re-enable that raced it: the authoritative
+        // status still says the plugin is available.
+        confirmedUnavailable.delete(pluginId);
       }
       return;
     } catch (error) {
@@ -279,6 +294,8 @@ function watchChanges(): void {
         unloadPluginRuntime(change.pluginId);
       } else if (change.pluginId && change.reason === "disabled") {
         await stopDisabledPlugin(change.pluginId);
+      } else if (change.pluginId && change.reason === "enabled") {
+        confirmedUnavailable.delete(change.pluginId);
       }
       // A change event is the backend telling this tab that a plugin was
       // enabled, disabled, installed, or uninstalled. Reading the list is what
@@ -419,7 +436,13 @@ async function fetchCatalog(
       // plugin that is still running (a failed validation, a swap window), and
       // that alone must not remove a runtime.
       for (const plugin of plugins) {
-        if (isRunnableRecord(plugin)) continue;
+        if (isRunnableRecord(plugin)) {
+          // A runnable record is the backend saying the plugin is available
+          // again. It supersedes any earlier disable marker.
+          confirmedUnavailable.delete(plugin.id);
+          continue;
+        }
+        confirmedUnavailable.add(plugin.id);
         bumpLoadGeneration(plugin.id);
         if (
           executedPluginIds.has(plugin.id) &&
@@ -687,7 +710,16 @@ async function executePluginScript(
     // still exist is left to its own load.
     if (!isLoadGenerationCurrent(plugin.id, options.generation)) {
       const latest = latestRecords.get(plugin.id);
-      if (!latest || !canExecute(latest)) {
+      // `confirmedUnavailable` is the authoritative signal that the teardown
+      // was real. `latestRecords` may still hold the old, runnable record
+      // while the catalog refresh is in flight; an import that finishes in
+      // that window must not use that stale record to decide it is safe to
+      // leave its routes registered.
+      if (
+        confirmedUnavailable.has(plugin.id) ||
+        !latest ||
+        !canExecute(latest)
+      ) {
         dropRuntime(plugin.id);
       }
       return false;
@@ -1076,6 +1108,7 @@ export function resetPawAppLoaderForTests(): void {
   executedPluginIds.clear();
   pendingImports.clear();
   loadGenerations.clear();
+  confirmedUnavailable.clear();
   declarationOwners.clear();
   latestRecords.clear();
   stopChanges?.();

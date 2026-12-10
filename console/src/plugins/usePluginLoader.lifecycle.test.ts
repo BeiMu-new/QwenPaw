@@ -747,6 +747,86 @@ describe("frontend plugin lifecycle teardown", () => {
     delete runtime.__entryGate;
   });
 
+  it("removes a late import even before the post-disable catalog returns", async () => {
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+      },
+    ];
+    let lists = 0;
+    let statuses = 0;
+    let releaseCatalog!: () => void;
+    const catalogGate = new Promise<Response>((resolve) => {
+      releaseCatalog = () => resolve(jsonResponse([]));
+    });
+    const runtime = globalThis as typeof globalThis & {
+      __entryStarted?: () => void;
+      __entryGate?: Promise<void>;
+    };
+    let started = false;
+    let releaseEntry!: () => void;
+    const entryGate = new Promise<void>((resolve) => {
+      releaseEntry = resolve;
+    });
+    runtime.__entryStarted = () => {
+      started = true;
+    };
+    runtime.__entryGate = entryGate;
+    const source = `/* late-import-before-catalog ${Date.now()}-${Math.random()} */
+      globalThis.__entryStarted();
+      await globalThis.__entryGate;
+      globalThis.__registerRoute("A");
+      export default true;
+    `;
+    const previousCreateObjectUrl = URL.createObjectURL;
+    URL.createObjectURL = vi.fn(
+      () => `data:text/javascript,${encodeURIComponent(source)}`,
+    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return new Response(source, { status: 200 });
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        return lists === 1 ? jsonResponse(installed) : catalogGate;
+      }
+      if (url.includes("/plugins/A/status")) {
+        statuses += 1;
+        return jsonResponse({
+          id: "A",
+          enabled: false,
+          loaded: false,
+          status: "disabled",
+        });
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    const startup = loadAllPlugins();
+    while (!started) await new Promise((r) => setTimeout(r, 0));
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
+    while (statuses < 1) await new Promise((r) => setTimeout(r, 0));
+    while (lists < 2) await new Promise((r) => setTimeout(r, 0));
+
+    // The disable is confirmed, but its catalog refresh is still pending.
+    // Finish the import now: the old runnable record is still in
+    // `latestRecords`, so only the confirmed-disable marker can clean this up.
+    releaseEntry();
+    await startup;
+    expect(routeRegistry.snapshot().map((row) => row.path)).not.toContain(
+      "/apps/A",
+    );
+
+    releaseCatalog();
+    await __flushLoads();
+    URL.createObjectURL = previousCreateObjectUrl;
+    delete runtime.__entryStarted;
+    delete runtime.__entryGate;
+  });
+
   it("keeps a running plugin when the catalog omits it without a disable notice", async () => {
     const sources = serveRealSources();
     const installed = [
