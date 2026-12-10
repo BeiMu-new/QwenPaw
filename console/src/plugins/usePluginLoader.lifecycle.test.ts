@@ -827,6 +827,161 @@ describe("frontend plugin lifecycle teardown", () => {
     delete runtime.__entryGate;
   });
 
+  it("ignores a late enabled status response after a newer disable was confirmed", async () => {
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+      },
+    ];
+    let lists = 0;
+    let statusCalls = 0;
+    let releaseCatalog!: () => void;
+    const catalogGate = new Promise<void>((resolve) => {
+      releaseCatalog = resolve;
+    });
+    let resolveFirstStatus!: (value: Response) => void;
+    const firstStatus = new Promise<Response>((resolve) => {
+      resolveFirstStatus = resolve;
+    });
+    const runtime = globalThis as typeof globalThis & {
+      __entryStarted?: () => void;
+      __entryGate?: Promise<void>;
+    };
+    let started = false;
+    let releaseEntry!: () => void;
+    const entryGate = new Promise<void>((resolve) => {
+      releaseEntry = resolve;
+    });
+    runtime.__entryStarted = () => {
+      started = true;
+    };
+    runtime.__entryGate = entryGate;
+    const source = `
+      /* out-of-order-enabled ${Date.now()}-${Math.random()} */
+      globalThis.__entryStarted();
+      await globalThis.__entryGate;
+      globalThis.__registerRoute("A");
+      export default true;
+    `;
+    const previousCreateObjectUrl = URL.createObjectURL;
+    URL.createObjectURL = vi.fn(
+      () => `data:text/javascript,${encodeURIComponent(source)}`,
+    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return new Response(source, { status: 200 });
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        if (lists === 1) return jsonResponse(installed);
+        await catalogGate;
+        return jsonResponse([]);
+      }
+      if (url.includes("/plugins/A/status")) {
+        statusCalls += 1;
+        if (statusCalls === 1) return firstStatus;
+        return jsonResponse({
+          id: "A",
+          enabled: false,
+          loaded: false,
+          status: "disabled",
+        });
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    const startup = loadAllPlugins();
+    while (!started) await new Promise((r) => setTimeout(r, 0));
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
+    while (statusCalls < 1) await new Promise((r) => setTimeout(r, 0));
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
+    while (statusCalls < 2) await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    // The newer notice confirmed the disable and set the marker. The older
+    // notice now answers "enabled"; it must not clear that marker.
+    resolveFirstStatus(
+      jsonResponse({
+        id: "A",
+        enabled: true,
+        loaded: false,
+        status: "active",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    releaseEntry();
+    await startup;
+    expect(routeRegistry.snapshot().map((row) => row.path)).not.toContain(
+      "/apps/A",
+    );
+
+    releaseCatalog();
+    await __flushLoads();
+    URL.createObjectURL = previousCreateObjectUrl;
+    delete runtime.__entryStarted;
+    delete runtime.__entryGate;
+  });
+
+  it("ignores a late disabled status response after a newer enable", async () => {
+    const sources = serveRealSources();
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+      },
+    ];
+    let statusCalls = 0;
+    let resolveFirstStatus!: (value: Response) => void;
+    const firstStatus = new Promise<Response>((resolve) => {
+      resolveFirstStatus = resolve;
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/"))
+        return new Response(sources.register("1.0.0"), { status: 200 });
+      if (url.includes("/frontend_plugin")) return jsonResponse(installed);
+      if (url.includes("/plugins/A/status")) {
+        statusCalls += 1;
+        return firstStatus;
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    await loadAllPlugins();
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
+
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
+    while (statusCalls < 1) await new Promise((r) => setTimeout(r, 0));
+    notifyPluginChange({ pluginId: "A", reason: "enabled" });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // The older probe still answers "disabled"; the newer enable owns the
+    // state now, so the route must stay.
+    resolveFirstStatus(
+      jsonResponse({
+        id: "A",
+        enabled: false,
+        loaded: false,
+        status: "disabled",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
+    sources.restore();
+  });
+
   it("keeps a running plugin when the catalog omits it without a disable notice", async () => {
     const sources = serveRealSources();
     const installed = [

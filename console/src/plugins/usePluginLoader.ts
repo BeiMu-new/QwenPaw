@@ -99,6 +99,27 @@ const loadGenerations = new Map<string, number>();
  */
 const confirmedUnavailable = new Set<string>();
 
+/**
+ * The newest change notice seen for a plugin.
+ *
+ * A status probe can outlive the notice that started it. Only the response for
+ * the newest notice may set or clear `confirmedUnavailable`; a late response
+ * for an older notice is ignored. Without this, a delayed `enabled` answer
+ * could clear a newer disable, or a delayed `disabled` answer could unload a
+ * plugin that was re-enabled afterwards.
+ */
+const changeEpochs = new Map<string, number>();
+
+function bumpChangeEpoch(pluginId: string): number {
+  const next = (changeEpochs.get(pluginId) ?? 0) + 1;
+  changeEpochs.set(pluginId, next);
+  return next;
+}
+
+function isCurrentChange(pluginId: string, epoch: number): boolean {
+  return (changeEpochs.get(pluginId) ?? 0) === epoch;
+}
+
 function bumpLoadGeneration(pluginId: string): number {
   const next = (loadGenerations.get(pluginId) ?? 0) + 1;
   loadGenerations.set(pluginId, next);
@@ -253,11 +274,16 @@ async function whenCatalogSettled(sinceRequestId: number): Promise<boolean> {
 const STATUS_CHECK_ATTEMPTS = 3;
 const STATUS_CHECK_RETRY_DELAYS_MS = [250, 1000];
 
-async function stopDisabledPlugin(pluginId: string): Promise<void> {
+async function stopDisabledPlugin(
+  pluginId: string,
+  changeEpoch: number,
+): Promise<void> {
   let lastError: unknown;
   for (let attempt = 0; attempt < STATUS_CHECK_ATTEMPTS; attempt += 1) {
+    if (!isCurrentChange(pluginId, changeEpoch)) return;
     try {
       const status = await fetchPluginStatus(pluginId);
+      if (!isCurrentChange(pluginId, changeEpoch)) return;
       if (!status.enabled || status.status === "disabled") {
         unloadPluginRuntime(pluginId);
       } else {
@@ -287,15 +313,20 @@ async function stopDisabledPlugin(pluginId: string): Promise<void> {
 function watchChanges(): void {
   if (stopChanges) return;
   const reconcile = (change: PluginChangeDetail = {}) => {
+    const changeEpoch = change.pluginId ? bumpChangeEpoch(change.pluginId) : 0;
     harnessRegistry.invalidateCatalog();
     void (async () => {
       await refreshHarnessCatalog().catch(() => {});
       if (change.pluginId && change.reason === "uninstalled") {
-        unloadPluginRuntime(change.pluginId);
+        if (isCurrentChange(change.pluginId, changeEpoch)) {
+          unloadPluginRuntime(change.pluginId);
+        }
       } else if (change.pluginId && change.reason === "disabled") {
-        await stopDisabledPlugin(change.pluginId);
+        await stopDisabledPlugin(change.pluginId, changeEpoch);
       } else if (change.pluginId && change.reason === "enabled") {
-        confirmedUnavailable.delete(change.pluginId);
+        if (isCurrentChange(change.pluginId, changeEpoch)) {
+          confirmedUnavailable.delete(change.pluginId);
+        }
       }
       // A change event is the backend telling this tab that a plugin was
       // enabled, disabled, installed, or uninstalled. Reading the list is what
@@ -1109,6 +1140,7 @@ export function resetPawAppLoaderForTests(): void {
   pendingImports.clear();
   loadGenerations.clear();
   confirmedUnavailable.clear();
+  changeEpochs.clear();
   declarationOwners.clear();
   latestRecords.clear();
   stopChanges?.();
