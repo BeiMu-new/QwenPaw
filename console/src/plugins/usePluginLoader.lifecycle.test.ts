@@ -827,6 +827,77 @@ describe("frontend plugin lifecycle teardown", () => {
     delete runtime.__entryGate;
   });
 
+  it("does not let a pre-disable catalog response clear the disable marker", async () => {
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+      },
+    ];
+    let lists = 0;
+    let releaseCatalog!: (value: Response) => void;
+    const catalogResponse = new Promise<Response>((resolve) => {
+      releaseCatalog = resolve;
+    });
+    const runtime = globalThis as typeof globalThis & {
+      __entryStarted?: () => void;
+      __entryGate?: Promise<void>;
+    };
+    let started = false;
+    let releaseEntry!: () => void;
+    const entryGate = new Promise<void>((resolve) => {
+      releaseEntry = resolve;
+    });
+    runtime.__entryStarted = () => {
+      started = true;
+    };
+    runtime.__entryGate = entryGate;
+    const source = `
+      /* pre-disable-catalog ${Date.now()}-${Math.random()} */
+      globalThis.__entryStarted();
+      await globalThis.__entryGate;
+      globalThis.__registerRoute("A");
+      export default true;
+    `;
+    const previousCreateObjectUrl = URL.createObjectURL;
+    URL.createObjectURL = vi.fn(
+      () => `data:text/javascript,${encodeURIComponent(source)}`,
+    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return new Response(source, { status: 200 });
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        return lists === 1 ? jsonResponse(installed) : catalogResponse;
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    const startup = loadAllPlugins();
+    while (!started) await new Promise((r) => setTimeout(r, 0));
+    const staleCatalog = fetchFrontendPlugins();
+    while (lists < 2) await new Promise((r) => setTimeout(r, 0));
+
+    // This request started before the disable. Its response is still the
+    // newest accepted list until a follow-up request starts, but it must not
+    // clear the marker that the disable has just set.
+    unloadPluginRuntime("A");
+    releaseCatalog(jsonResponse(installed));
+    await staleCatalog;
+
+    releaseEntry();
+    await startup;
+    expect(routeRegistry.snapshot().map((row) => row.path)).not.toContain(
+      "/apps/A",
+    );
+    URL.createObjectURL = previousCreateObjectUrl;
+    delete runtime.__entryStarted;
+    delete runtime.__entryGate;
+  });
+
   it("ignores a late enabled status response after a newer disable was confirmed", async () => {
     const installed = [
       {

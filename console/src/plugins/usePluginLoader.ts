@@ -97,7 +97,22 @@ const loadGenerations = new Map<string, number>();
  * in flight. An entry that finishes importing in that window must use this
  * marker, not that stale record, to know the teardown was authoritative.
  */
-const confirmedUnavailable = new Set<string>();
+const confirmedUnavailable = new Map<string, number>();
+
+/**
+ * Monotonic sequence for catalog requests and disable confirmations.
+ *
+ * A catalog request can start before a disable and be accepted after it. If
+ * that old request carries the pre-disable runnable record, it must not clear
+ * the newer disable marker. Each accepted request compares its start sequence
+ * with the marker sequence before changing the marker.
+ */
+let changeSequence = 0;
+
+function nextChangeSequence(): number {
+  changeSequence += 1;
+  return changeSequence;
+}
 
 /**
  * The newest change notice seen for a plugin.
@@ -179,7 +194,7 @@ function dropRuntime(pluginId: string): void {
  * plugin is off, so its script must not run and register a page afterwards.
  */
 export function unloadPluginRuntime(pluginId: string): void {
-  confirmedUnavailable.add(pluginId);
+  confirmedUnavailable.set(pluginId, nextChangeSequence());
   bumpLoadGeneration(pluginId);
   dropRuntime(pluginId);
 }
@@ -394,6 +409,7 @@ async function fetchCatalog(
   pawAppId?: string,
 ): Promise<PluginCatalog> {
   const epoch = loaderEpoch;
+  const changeSequenceAtStart = changeSequence;
   // A caller from a previous generation must not advance the request counter:
   // it would supersede the current caller's own list and make that list look
   // stale. Only a reset produces this, and only a test performs one.
@@ -467,13 +483,20 @@ async function fetchCatalog(
       // plugin that is still running (a failed validation, a swap window), and
       // that alone must not remove a runtime.
       for (const plugin of plugins) {
+        const marker = confirmedUnavailable.get(plugin.id);
         if (isRunnableRecord(plugin)) {
           // A runnable record is the backend saying the plugin is available
-          // again. It supersedes any earlier disable marker.
-          confirmedUnavailable.delete(plugin.id);
+          // again. It may clear a marker only when this request started after
+          // the marker: a request started before the disable still carries the
+          // old runnable record and must not resurrect the plugin.
+          if (marker === undefined || changeSequenceAtStart >= marker) {
+            confirmedUnavailable.delete(plugin.id);
+          }
           continue;
         }
-        confirmedUnavailable.add(plugin.id);
+        if (marker === undefined || changeSequenceAtStart >= marker) {
+          confirmedUnavailable.set(plugin.id, changeSequenceAtStart);
+        }
         bumpLoadGeneration(plugin.id);
         if (
           executedPluginIds.has(plugin.id) &&
@@ -1141,6 +1164,7 @@ export function resetPawAppLoaderForTests(): void {
   loadGenerations.clear();
   confirmedUnavailable.clear();
   changeEpochs.clear();
+  changeSequence = 0;
   declarationOwners.clear();
   latestRecords.clear();
   stopChanges?.();
