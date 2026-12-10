@@ -100,6 +100,14 @@ const loadGenerations = new Map<string, number>();
 const confirmedUnavailable = new Map<string, number>();
 
 /**
+ * The latest authoritative plugin state we have seen outside the catalog.
+ * A catalog request that started before this sequence must not apply its
+ * disabled-record teardown; the status probe already said the plugin is
+ * enabled, and the catalog response is older than that answer.
+ */
+const confirmedStateSequences = new Map<string, number>();
+
+/**
  * Monotonic sequence for catalog requests and disable confirmations.
  *
  * A catalog request can start before a disable and be accepted after it. If
@@ -194,7 +202,9 @@ function dropRuntime(pluginId: string): void {
  * plugin is off, so its script must not run and register a page afterwards.
  */
 export function unloadPluginRuntime(pluginId: string): void {
-  confirmedUnavailable.set(pluginId, nextChangeSequence());
+  const sequence = nextChangeSequence();
+  confirmedUnavailable.set(pluginId, sequence);
+  confirmedStateSequences.set(pluginId, sequence);
   bumpLoadGeneration(pluginId);
   dropRuntime(pluginId);
 }
@@ -305,6 +315,7 @@ async function stopDisabledPlugin(
         // A stale notice or a re-enable that raced it: the authoritative
         // status still says the plugin is available.
         confirmedUnavailable.delete(pluginId);
+        confirmedStateSequences.set(pluginId, nextChangeSequence());
       }
       return;
     } catch (error) {
@@ -341,6 +352,7 @@ function watchChanges(): void {
       } else if (change.pluginId && change.reason === "enabled") {
         if (isCurrentChange(change.pluginId, changeEpoch)) {
           confirmedUnavailable.delete(change.pluginId);
+          confirmedStateSequences.set(change.pluginId, nextChangeSequence());
         }
       }
       // A change event is the backend telling this tab that a plugin was
@@ -483,6 +495,15 @@ async function fetchCatalog(
       // plugin that is still running (a failed validation, a swap window), and
       // that alone must not remove a runtime.
       for (const plugin of plugins) {
+        const stateSequence = confirmedStateSequences.get(plugin.id);
+        // The status probe already answered for this plugin after this list
+        // request started. Its old disabled record must not undo that answer.
+        if (
+          stateSequence !== undefined &&
+          changeSequenceAtStart < stateSequence
+        ) {
+          continue;
+        }
         const marker = confirmedUnavailable.get(plugin.id);
         if (isRunnableRecord(plugin)) {
           // A runnable record is the backend saying the plugin is available
@@ -491,12 +512,21 @@ async function fetchCatalog(
           // old runnable record and must not resurrect the plugin.
           if (marker === undefined || changeSequenceAtStart >= marker) {
             confirmedUnavailable.delete(plugin.id);
+            confirmedStateSequences.set(
+              plugin.id,
+              Math.max(stateSequence ?? 0, changeSequenceAtStart),
+            );
           }
           continue;
         }
-        if (marker === undefined || changeSequenceAtStart >= marker) {
-          confirmedUnavailable.set(plugin.id, changeSequenceAtStart);
+        if (marker !== undefined && changeSequenceAtStart < marker) {
+          continue;
         }
+        confirmedUnavailable.set(plugin.id, changeSequenceAtStart);
+        confirmedStateSequences.set(
+          plugin.id,
+          Math.max(stateSequence ?? 0, changeSequenceAtStart),
+        );
         bumpLoadGeneration(plugin.id);
         if (
           executedPluginIds.has(plugin.id) &&
@@ -1163,6 +1193,7 @@ export function resetPawAppLoaderForTests(): void {
   pendingImports.clear();
   loadGenerations.clear();
   confirmedUnavailable.clear();
+  confirmedStateSequences.clear();
   changeEpochs.clear();
   changeSequence = 0;
   declarationOwners.clear();
