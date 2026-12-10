@@ -630,6 +630,123 @@ describe("frontend plugin lifecycle teardown", () => {
     sources.restore();
   });
 
+  it("retries a status probe that fails before unloading a disabled plugin", async () => {
+    const sources = serveRealSources();
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+      },
+    ];
+    let lists = 0;
+    let statuses = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/"))
+        return new Response(sources.register("1.0.0"), { status: 200 });
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        return jsonResponse(lists === 1 ? installed : []);
+      }
+      if (url.includes("/plugins/A/status")) {
+        statuses += 1;
+        if (statuses < 3) throw new Error("temporary status failure");
+        return jsonResponse({
+          id: "A",
+          enabled: false,
+          loaded: false,
+          status: "disabled",
+        });
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    await loadAllPlugins();
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
+    await new Promise((r) => setTimeout(r, 1600));
+    await __flushLoads();
+
+    expect(statuses).toBe(3);
+    expect(routeRegistry.snapshot().map((row) => row.path)).not.toContain(
+      "/apps/A",
+    );
+    sources.restore();
+  });
+
+  it("removes routes registered by an import that finishes after a disable", async () => {
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+      },
+    ];
+    let lists = 0;
+    let statuses = 0;
+    const runtime = globalThis as typeof globalThis & {
+      __entryStarted?: () => void;
+      __entryGate?: Promise<void>;
+    };
+    let started = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    runtime.__entryStarted = () => {
+      started = true;
+    };
+    runtime.__entryGate = gate;
+    const source = `
+      globalThis.__entryStarted();
+      await globalThis.__entryGate;
+      globalThis.__registerRoute("A");
+      export default true;
+    `;
+    const previousCreateObjectUrl = URL.createObjectURL;
+    URL.createObjectURL = vi.fn(
+      () => `data:text/javascript,${encodeURIComponent(source)}`,
+    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/")) return new Response(source, { status: 200 });
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        return jsonResponse(lists === 1 ? installed : []);
+      }
+      if (url.includes("/plugins/A/status")) {
+        statuses += 1;
+        return jsonResponse({
+          id: "A",
+          enabled: false,
+          loaded: false,
+          status: "disabled",
+        });
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    const startup = loadAllPlugins();
+    while (!started) await new Promise((r) => setTimeout(r, 0));
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
+    while (statuses < 1) await new Promise((r) => setTimeout(r, 0));
+    while (lists < 2) await new Promise((r) => setTimeout(r, 0));
+    release();
+    await startup;
+    await __flushLoads();
+
+    expect(routeRegistry.snapshot().map((row) => row.path)).not.toContain(
+      "/apps/A",
+    );
+    URL.createObjectURL = previousCreateObjectUrl;
+    delete runtime.__entryStarted;
+    delete runtime.__entryGate;
+  });
+
   it("keeps a running plugin when the catalog omits it without a disable notice", async () => {
     const sources = serveRealSources();
     const installed = [

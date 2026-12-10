@@ -239,20 +239,34 @@ async function whenCatalogSettled(sinceRequestId: number): Promise<boolean> {
  * endpoint is the authoritative query, and the notification carries the ID
  * that makes it possible.
  */
+const STATUS_CHECK_ATTEMPTS = 3;
+const STATUS_CHECK_RETRY_DELAYS_MS = [250, 1000];
+
 async function stopDisabledPlugin(pluginId: string): Promise<void> {
-  try {
-    const status = await fetchPluginStatus(pluginId);
-    if (!status.enabled || status.status === "disabled") {
-      unloadPluginRuntime(pluginId);
+  let lastError: unknown;
+  for (let attempt = 0; attempt < STATUS_CHECK_ATTEMPTS; attempt += 1) {
+    try {
+      const status = await fetchPluginStatus(pluginId);
+      if (!status.enabled || status.status === "disabled") {
+        unloadPluginRuntime(pluginId);
+      }
+      return;
+    } catch (error) {
+      lastError = error;
+      // A disabled plugin is absent from the frontend catalog, so there is no
+      // later list that can discover it again on its own. Retry the status
+      // probe here instead of waiting for another event or a page refresh.
+      if (attempt < STATUS_CHECK_ATTEMPTS - 1) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, STATUS_CHECK_RETRY_DELAYS_MS[attempt]),
+        );
+      }
     }
-  } catch (error) {
-    // A status probe can fail transiently; keep the runtime rather than
-    // treating an unreadable status as a disable.
-    console.warn(
-      `[PluginLoader] could not confirm plugin ${pluginId} is disabled:`,
-      error,
-    );
   }
+  console.warn(
+    `[PluginLoader] could not confirm plugin ${pluginId} is disabled after ${STATUS_CHECK_ATTEMPTS} attempts:`,
+    lastError,
+  );
 }
 
 function watchChanges(): void {
@@ -662,6 +676,22 @@ async function executePluginScript(
   pendingImports.set(plugin.id, (pendingImports.get(plugin.id) ?? 0) + 1);
   try {
     await import(/* @vite-ignore */ blobUrl);
+    // An entry can await while it evaluates, long enough for a disable to
+    // arrive after the pre-import checks. Its module has now run and may have
+    // registered routes after the teardown, so check the load generation once
+    // more. A catalog record alone is not a disable: a list can land mid-import
+    // and still need to keep the build that actually ran, so only a generation
+    // bump — issued by disable, uninstall, or a forced reload — invalidates this
+    // import. If the newest accepted catalog no longer offers a runnable build,
+    // remove whatever the stale import left behind; a newer build that does
+    // still exist is left to its own load.
+    if (!isLoadGenerationCurrent(plugin.id, options.generation)) {
+      const latest = latestRecords.get(plugin.id);
+      if (!latest || !canExecute(latest)) {
+        dropRuntime(plugin.id);
+      }
+      return false;
+    }
     executedPluginIds.add(plugin.id);
   } catch (error) {
     if (runtimeDropped) {
