@@ -13,12 +13,14 @@ import type {
   ReorderAgentsResponse,
 } from "../types/agents";
 
-export interface MemoryReindexResult {
-  status: "completed" | "partial";
-  scope: string;
-  failed_scopes?: string[];
-  results?: Record<string, unknown>;
-}
+export type MemoryReindexResult =
+  | { status: "completed"; scope: string }
+  | {
+      status: "partial";
+      scope: "all";
+      failed_scopes: string[];
+      results: Record<string, unknown>;
+    };
 
 export interface ReMeComponentMemoryUsage {
   bytes: number;
