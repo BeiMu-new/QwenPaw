@@ -108,6 +108,24 @@ const confirmedUnavailable = new Map<string, number>();
 const confirmedStateSequences = new Map<string, number>();
 
 /**
+ * Status probes currently in flight for a plugin. While one is running, an
+ * accepted catalog must not tear the plugin down: the catalog may predate the
+ * status answer and would otherwise unload a plugin that the probe is about to
+ * confirm as enabled.
+ */
+const statusProbes = new Map<string, number>();
+
+function beginStatusProbe(pluginId: string): void {
+  statusProbes.set(pluginId, (statusProbes.get(pluginId) ?? 0) + 1);
+}
+
+function endStatusProbe(pluginId: string): void {
+  const remaining = (statusProbes.get(pluginId) ?? 1) - 1;
+  if (remaining > 0) statusProbes.set(pluginId, remaining);
+  else statusProbes.delete(pluginId);
+}
+
+/**
  * Monotonic sequence for catalog requests and disable confirmations.
  *
  * A catalog request can start before a disable and be accepted after it. If
@@ -304,36 +322,42 @@ async function stopDisabledPlugin(
   changeEpoch: number,
 ): Promise<void> {
   let lastError: unknown;
-  for (let attempt = 0; attempt < STATUS_CHECK_ATTEMPTS; attempt += 1) {
-    if (!isCurrentChange(pluginId, changeEpoch)) return;
-    try {
-      const status = await fetchPluginStatus(pluginId);
+  beginStatusProbe(pluginId);
+  try {
+    for (let attempt = 0; attempt < STATUS_CHECK_ATTEMPTS; attempt += 1) {
       if (!isCurrentChange(pluginId, changeEpoch)) return;
-      if (!status.enabled || status.status === "disabled") {
-        unloadPluginRuntime(pluginId);
-      } else {
-        // A stale notice or a re-enable that raced it: the authoritative
-        // status still says the plugin is available.
-        confirmedUnavailable.delete(pluginId);
-        confirmedStateSequences.set(pluginId, nextChangeSequence());
-      }
-      return;
-    } catch (error) {
-      lastError = error;
-      // A disabled plugin is absent from the frontend catalog, so there is no
-      // later list that can discover it again on its own. Retry the status
-      // probe here instead of waiting for another event or a page refresh.
-      if (attempt < STATUS_CHECK_ATTEMPTS - 1) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, STATUS_CHECK_RETRY_DELAYS_MS[attempt]),
-        );
+      try {
+        const status = await fetchPluginStatus(pluginId);
+        if (!isCurrentChange(pluginId, changeEpoch)) return;
+        if (!status.enabled || status.status === "disabled") {
+          unloadPluginRuntime(pluginId);
+        } else {
+          // A stale notice or a re-enable that raced it: the authoritative
+          // status still says the plugin is available.
+          confirmedUnavailable.delete(pluginId);
+          confirmedStateSequences.set(pluginId, nextChangeSequence());
+        }
+        return;
+      } catch (error) {
+        lastError = error;
+        // A disabled plugin is absent from the frontend catalog, so there is
+        // no later list that can discover it again on its own. Retry the
+        // status probe here instead of waiting for another event or a page
+        // refresh.
+        if (attempt < STATUS_CHECK_ATTEMPTS - 1) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, STATUS_CHECK_RETRY_DELAYS_MS[attempt]),
+          );
+        }
       }
     }
+    console.warn(
+      `[PluginLoader] could not confirm plugin ${pluginId} is disabled after ${STATUS_CHECK_ATTEMPTS} attempts:`,
+      lastError,
+    );
+  } finally {
+    endStatusProbe(pluginId);
   }
-  console.warn(
-    `[PluginLoader] could not confirm plugin ${pluginId} is disabled after ${STATUS_CHECK_ATTEMPTS} attempts:`,
-    lastError,
-  );
 }
 
 function watchChanges(): void {
@@ -495,6 +519,9 @@ async function fetchCatalog(
       // plugin that is still running (a failed validation, a swap window), and
       // that alone must not remove a runtime.
       for (const plugin of plugins) {
+        // A status probe is the authoritative answer and is still in flight.
+        // Do not let a catalog that may predate it unload or mark the plugin.
+        if (statusProbes.has(plugin.id)) continue;
         const stateSequence = confirmedStateSequences.get(plugin.id);
         // The status probe already answered for this plugin after this list
         // request started. Its old disabled record must not undo that answer.
@@ -1194,6 +1221,7 @@ export function resetPawAppLoaderForTests(): void {
   loadGenerations.clear();
   confirmedUnavailable.clear();
   confirmedStateSequences.clear();
+  statusProbes.clear();
   changeEpochs.clear();
   changeSequence = 0;
   declarationOwners.clear();

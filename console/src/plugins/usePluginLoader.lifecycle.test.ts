@@ -898,6 +898,86 @@ describe("frontend plugin lifecycle teardown", () => {
     delete runtime.__entryGate;
   });
 
+  it("keeps a running plugin when an old disabled catalog arrives during a status probe", async () => {
+    const sources = serveRealSources();
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+      },
+    ];
+    const disabled = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: false,
+        status: "disabled",
+      },
+    ];
+    let lists = 0;
+    let statusCalls = 0;
+    let releaseCatalog!: (value: Response) => void;
+    const catalogResponse = new Promise<Response>((resolve) => {
+      releaseCatalog = resolve;
+    });
+    let resolveStatus!: (value: Response) => void;
+    const statusResponse = new Promise<Response>((resolve) => {
+      resolveStatus = resolve;
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/"))
+        return new Response(sources.register("1.0.0"), { status: 200 });
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        if (lists === 1) return jsonResponse(installed);
+        if (lists === 2) return catalogResponse;
+        return jsonResponse(installed);
+      }
+      if (url.includes("/plugins/A/status")) {
+        statusCalls += 1;
+        return statusResponse;
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    await loadAllPlugins();
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
+
+    const oldCatalog = fetchFrontendPlugins();
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
+    while (statusCalls < 1) await new Promise((r) => setTimeout(r, 0));
+
+    // The probe is still in flight; this older disabled list must not unload
+    // the runtime before the probe can answer enabled.
+    releaseCatalog(jsonResponse(disabled));
+    const catalog = await oldCatalog;
+    expect(catalog.stale).toBe(false);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
+
+    resolveStatus(
+      jsonResponse({
+        id: "A",
+        enabled: true,
+        loaded: true,
+        status: "active",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
+    sources.restore();
+  });
+
   it("ignores a late enabled status response after a newer disable was confirmed", async () => {
     const installed = [
       {
