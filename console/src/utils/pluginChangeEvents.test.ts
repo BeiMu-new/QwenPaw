@@ -20,31 +20,41 @@ describe("pluginChangeEvents", () => {
     const listener = vi.fn();
     const stop = subscribeToPluginChanges(listener);
 
-    notifyPluginChange();
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
 
     expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith({
+      pluginId: "A",
+      reason: "disabled",
+    });
     stop();
   });
 
-  it("broadcasts through storage when BroadcastChannel is unavailable", () => {
+  it("broadcasts the plugin id through storage when BroadcastChannel is unavailable", () => {
     vi.stubGlobal("BroadcastChannel", undefined);
     const listener = vi.fn();
     const stop = subscribeToPluginChanges(listener);
 
-    notifyPluginChange();
+    notifyPluginChange({ pluginId: "A", reason: "uninstalled" });
     expect(listener).toHaveBeenCalledTimes(1);
     expect(localStorage.setItem).toHaveBeenCalledWith(
       "qwenpaw:plugins-changed-at",
-      expect.any(String),
+      expect.stringContaining('"pluginId":"A"'),
     );
 
     window.dispatchEvent(
       new StorageEvent("storage", {
         key: "qwenpaw:plugins-changed-at",
-        newValue: "changed",
+        newValue: JSON.stringify({
+          detail: { pluginId: "A", reason: "uninstalled" },
+          nonce: "other-tab",
+        }),
       }),
     );
-    expect(listener).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenLastCalledWith({
+      pluginId: "A",
+      reason: "uninstalled",
+    });
 
     stop();
   });

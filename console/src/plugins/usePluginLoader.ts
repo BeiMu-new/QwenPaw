@@ -1,9 +1,13 @@
 /** Frontend plugin loading utilities. */
 
 import { getApiToken, getApiUrl } from "../api/config";
+import { fetchPluginStatus } from "../api/modules/plugin";
 import { removePluginRuntime } from "./pluginRuntimeCleanup";
 import { routeRegistry } from "./registry/store";
-import { subscribeToPluginChanges } from "../utils/pluginChangeEvents";
+import {
+  subscribeToPluginChanges,
+  type PluginChangeDetail,
+} from "../utils/pluginChangeEvents";
 import { harnessRegistry, refreshHarnessCatalog } from "./harnesses";
 import { loadHostUiDependencies } from "./hostUiDependencies";
 import {
@@ -224,12 +228,44 @@ async function whenCatalogSettled(sinceRequestId: number): Promise<boolean> {
   );
 }
 
+/**
+ * Confirm that a plugin announced as disabled is really off before removing
+ * the runtime another tab is still using.
+ *
+ * The frontend catalog cannot answer this: `frontend_plugin.py` only lists
+ * executable records, so a disabled plugin is omitted, not returned with
+ * `enabled: false`. Omission alone is also not a disable signal (a validation
+ * failure or a swap can temporarily hide a running plugin). The status
+ * endpoint is the authoritative query, and the notification carries the ID
+ * that makes it possible.
+ */
+async function stopDisabledPlugin(pluginId: string): Promise<void> {
+  try {
+    const status = await fetchPluginStatus(pluginId);
+    if (!status.enabled || status.status === "disabled") {
+      unloadPluginRuntime(pluginId);
+    }
+  } catch (error) {
+    // A status probe can fail transiently; keep the runtime rather than
+    // treating an unreadable status as a disable.
+    console.warn(
+      `[PluginLoader] could not confirm plugin ${pluginId} is disabled:`,
+      error,
+    );
+  }
+}
+
 function watchChanges(): void {
   if (stopChanges) return;
-  const reconcile = () => {
+  const reconcile = (change: PluginChangeDetail = {}) => {
     harnessRegistry.invalidateCatalog();
     void (async () => {
       await refreshHarnessCatalog().catch(() => {});
+      if (change.pluginId && change.reason === "uninstalled") {
+        unloadPluginRuntime(change.pluginId);
+      } else if (change.pluginId && change.reason === "disabled") {
+        await stopDisabledPlugin(change.pluginId);
+      }
       // A change event is the backend telling this tab that a plugin was
       // enabled, disabled, installed, or uninstalled. Reading the list is what
       // turns that notification into a decision the loader can act on: a
@@ -251,10 +287,11 @@ function watchChanges(): void {
     );
   };
   const stopPlugins = subscribeToPluginChanges(reconcile);
-  window.addEventListener("qwenpaw:auth-changed", reconcile);
+  const onAuthChanged = () => reconcile();
+  window.addEventListener("qwenpaw:auth-changed", onAuthChanged);
   stopChanges = () => {
     stopPlugins();
-    window.removeEventListener("qwenpaw:auth-changed", reconcile);
+    window.removeEventListener("qwenpaw:auth-changed", onAuthChanged);
   };
 }
 

@@ -571,4 +571,95 @@ describe("frontend plugin lifecycle teardown", () => {
     ).toThrow(/declares no SDK/);
     sources.restore();
   });
+
+  it("retires a running plugin when another tab reports a disable the catalog omits", async () => {
+    // Reviewer path: `frontend_plugin.py` skips non-executable records, so a
+    // disabled plugin is absent from the list rather than returned with
+    // `enabled: false`. Omission alone must stay harmless (it can be a
+    // transient validation/swap window), so the notification carries the ID
+    // and the loader asks the status endpoint before tearing the runtime down.
+    const sources = serveRealSources();
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+        sdk_version: "1.2.0",
+        sdk_capabilities: ["themeTokens"],
+      },
+    ];
+    let lists = 0;
+    let statuses = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/"))
+        return new Response(sources.register("1.0.0"), { status: 200 });
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        return jsonResponse(lists === 1 ? installed : []);
+      }
+      if (url.includes("/plugins/A/status")) {
+        statuses += 1;
+        return jsonResponse({
+          id: "A",
+          enabled: false,
+          loaded: false,
+          status: "disabled",
+        });
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    await loadAllPlugins();
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
+
+    notifyPluginChange({ pluginId: "A", reason: "disabled" });
+    while (statuses < 1) await new Promise((r) => setTimeout(r, 0));
+    while (lists < 2) await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(statuses).toBe(1);
+    expect(routeRegistry.snapshot().map((row) => row.path)).not.toContain(
+      "/apps/A",
+    );
+    expect(getPluginSdkDeclaration("A")).toBeUndefined();
+    sources.restore();
+  });
+
+  it("keeps a running plugin when the catalog omits it without a disable notice", async () => {
+    const sources = serveRealSources();
+    const installed = [
+      {
+        ...plugin("A", "frontend"),
+        enabled: true,
+        status: "active",
+      },
+    ];
+    let lists = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/files/"))
+        return new Response(sources.register("1.0.0"), { status: 200 });
+      if (url.includes("/frontend_plugin")) {
+        lists += 1;
+        return jsonResponse(lists === 1 ? installed : []);
+      }
+      if (url.includes("/agents/backends"))
+        return jsonResponse({ backends: [] });
+      return new Response("export default true", { status: 200 });
+    });
+
+    await loadAllPlugins();
+    await fetchFrontendPlugins();
+
+    expect(lists).toBe(2);
+    expect(routeRegistry.snapshot().map((row) => row.path)).toContain(
+      "/apps/A",
+    );
+    sources.restore();
+  });
 });
