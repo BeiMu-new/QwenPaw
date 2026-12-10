@@ -741,6 +741,98 @@ def test_rebuild_memory_index_reports_a_failed_tag_rebuild(
     assert "rebuild failed" in response.json()["detail"].lower()
 
 
+def test_rebuild_memory_index_reports_partial_all_when_tag_failed(
+    client,
+    fake_config,
+    manager_mock,
+):
+    """A full rebuild can finish while its optional tag part failed."""
+    agent_config = AgentProfileConfig(id="bot", name="Bot")
+    metadata = {
+        "scope": "all",
+        "bm25": {"indexed": 7},
+        "embedding": {"indexed": 5},
+        "tag": {"indexed": 0, "scope": "tag", "failed": True},
+    }
+    reindex_response = MagicMock(
+        success=True,
+        answer="Reindexed scope=all: bm25=7, embedding=5, tag=0 (failed)",
+        metadata=metadata,
+    )
+    memory_manager = MagicMock(spec=MemoryActionProvider)
+    memory_manager.run_action = AsyncMock(return_value=reindex_response)
+    manager_mock.get_agent = AsyncMock(
+        return_value=MagicMock(memory_manager=memory_manager),
+    )
+
+    with (
+        patch(
+            "qwenpaw.app.routers.agents.load_config",
+            return_value=fake_config,
+        ),
+        patch(
+            "qwenpaw.app.routers.agents.load_agent_config",
+            return_value=agent_config,
+        ),
+    ):
+        response = client.post(
+            "/api/agents/bot/memory/reindex?scope=all",
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "partial",
+        "scope": "all",
+        "failed_scopes": ["tag"],
+        "results": {
+            "bm25": {"indexed": 7},
+            "embedding": {"indexed": 5},
+            "tag": {"indexed": 0, "scope": "tag", "failed": True},
+        },
+    }
+
+
+def test_rebuild_memory_index_reports_completed_all_without_failures(
+    client,
+    fake_config,
+    manager_mock,
+):
+    """A full rebuild with healthy indexes keeps the existing completed shape."""
+    agent_config = AgentProfileConfig(id="bot", name="Bot")
+    reindex_response = MagicMock(
+        success=True,
+        answer="Reindexed scope=all",
+        metadata={
+            "scope": "all",
+            "bm25": {"indexed": 7},
+            "embedding": {"indexed": 5},
+            "tag": {"indexed": 3},
+        },
+    )
+    memory_manager = MagicMock(spec=MemoryActionProvider)
+    memory_manager.run_action = AsyncMock(return_value=reindex_response)
+    manager_mock.get_agent = AsyncMock(
+        return_value=MagicMock(memory_manager=memory_manager),
+    )
+
+    with (
+        patch(
+            "qwenpaw.app.routers.agents.load_config",
+            return_value=fake_config,
+        ),
+        patch(
+            "qwenpaw.app.routers.agents.load_agent_config",
+            return_value=agent_config,
+        ),
+    ):
+        response = client.post(
+            "/api/agents/bot/memory/reindex?scope=all",
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "completed", "scope": "all"}
+
+
 def test_rebuild_memory_index_rejects_concurrent_run(
     client,
     fake_config,

@@ -13,6 +13,13 @@ import type {
   ReorderAgentsResponse,
 } from "../types/agents";
 
+export interface MemoryReindexResult {
+  status: "completed" | "partial";
+  scope: string;
+  failed_scopes?: string[];
+  results?: Record<string, unknown>;
+}
+
 export interface ReMeComponentMemoryUsage {
   bytes: number;
   human: string;
@@ -109,7 +116,7 @@ export const agentsApi = {
     agentId: string,
     scope: "all" | "bm25" | "embedding" | "tag" = "all",
   ) =>
-    request<{ status: "completed"; scope: string }>(
+    request<MemoryReindexResult>(
       `/agents/${agentId}/memory/reindex?scope=${scope}`,
       {
         method: "POST",

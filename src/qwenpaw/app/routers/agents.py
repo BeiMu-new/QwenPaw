@@ -1518,6 +1518,17 @@ async def update_agent_model_settings(
     return updated
 
 
+def _reindex_index_results(metadata: Any) -> dict[str, Any]:
+    """Return the per-index parts of a ReMe full-reindex report."""
+    if not isinstance(metadata, dict):
+        return {}
+    return {
+        name: metadata[name]
+        for name in ("bm25", "embedding", "tag")
+        if isinstance(metadata.get(name), dict)
+    }
+
+
 @router.post(
     "/{agentId}/memory/reindex",
     summary="Rebuild agent memory index",
@@ -1527,7 +1538,7 @@ async def rebuild_agent_memory_index(
     agentId: str = PathParam(...),
     scope: Literal["all", "bm25", "embedding", "tag"] = "all",
     request: Request = None,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Run the expensive ReMe reindex job as an explicit maintenance task."""
     config = await run_sync_io(load_config)
     if agentId not in config.agents.profiles:
@@ -1580,16 +1591,36 @@ async def rebuild_agent_memory_index(
         )
     if not response.success:
         raise HTTPException(status_code=500, detail=str(response.answer))
+    metadata = getattr(response, "metadata", None)
     if scope == "tag":
         # Newer ReMe versions keep a failed optional tag rebuild as a
         # success (ReMe#780) so it cannot take the whole reindex down.
         # Do not tell the Console it completed when the index is unusable.
-        metadata = getattr(response, "metadata", None)
         if isinstance(metadata, dict) and metadata.get("failed"):
             raise HTTPException(
                 status_code=500,
                 detail="Memory tag index rebuild failed",
             )
+
+    if scope == "all" and isinstance(metadata, dict):
+        # A full rebuild can succeed overall while the optional tag index
+        # fails; ReMe#780 puts that failure under metadata["tag"]. Reporting
+        # a bare "completed" here tells callers the tag index is usable when
+        # it is not. Keep the successful BM25/embedding work visible and name
+        # the failed part instead of throwing the whole result away.
+        results = _reindex_index_results(metadata)
+        failed_scopes = [
+            name
+            for name, result in results.items()
+            if result.get("failed") is True
+        ]
+        if failed_scopes:
+            return {
+                "status": "partial",
+                "scope": "all",
+                "failed_scopes": failed_scopes,
+                "results": results,
+            }
 
     return {"status": "completed", "scope": scope}
 
