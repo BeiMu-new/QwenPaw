@@ -364,6 +364,14 @@ function watchChanges(): void {
   if (stopChanges) return;
   const reconcile = (change: PluginChangeDetail = {}) => {
     const changeEpoch = change.pluginId ? bumpChangeEpoch(change.pluginId) : 0;
+    // Start the authoritative status probe before waiting for the harness
+    // catalog. A disabled response can arrive during that wait; if the probe
+    // has not registered yet, the old catalog can unload the plugin first and
+    // the later enabled answer has nothing to preserve.
+    const stopProbe =
+      change.pluginId && change.reason === "disabled"
+        ? stopDisabledPlugin(change.pluginId, changeEpoch)
+        : null;
     harnessRegistry.invalidateCatalog();
     void (async () => {
       await refreshHarnessCatalog().catch(() => {});
@@ -372,7 +380,7 @@ function watchChanges(): void {
           unloadPluginRuntime(change.pluginId);
         }
       } else if (change.pluginId && change.reason === "disabled") {
-        await stopDisabledPlugin(change.pluginId, changeEpoch);
+        if (stopProbe) await stopProbe;
       } else if (change.pluginId && change.reason === "enabled") {
         if (isCurrentChange(change.pluginId, changeEpoch)) {
           confirmedUnavailable.delete(change.pluginId);
