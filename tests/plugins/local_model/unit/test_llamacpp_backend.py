@@ -2895,6 +2895,74 @@ def test_windows_stop_skips_a_handle_from_another_process(
     kernel.CloseHandle.assert_called_once_with(123)
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="pidfd path is POSIX-only",
+)
+async def test_recorded_server_stop_opens_pidfd_before_identity_check(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """The pidfd must name the process before its identity is checked.
+
+    Otherwise the original can exit, the pid can be reused, and a pidfd opened
+    after the check would point at the replacement.
+    """
+    backend = _build_downloader(monkeypatch)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    _record(backend, pid=4321, port=51000, model_name="A", model_path=model)
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        backend,
+        "_is_port_available",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "pid_is_alive",
+        lambda *_args, **_kwargs: True,
+    )
+
+    def open_reference(pid):
+        calls.append(f"open:{pid}")
+        return 99
+
+    def close_reference(fd):
+        calls.append(f"close:{fd}")
+
+    def stop(pid, **_kwargs):
+        calls.append(f"stop:{pid}")
+
+    monkeypatch.setattr(
+        downloader_module,
+        "open_process_reference",
+        open_reference,
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "close_process_reference",
+        close_reference,
+    )
+    monkeypatch.setattr(downloader_module, "stop_server_by_pid", stop)
+
+    async def verify(record):
+        calls.append(f"verify:{record['pid']}")
+        return _RECORD_STARTED_AT_EPOCH
+
+    monkeypatch.setattr(backend, "_verified_record_process", verify)
+
+    await backend._stop_recorded_server_if_present()
+
+    assert calls == [
+        "open:4321",
+        "verify:4321",
+        "stop:4321",
+        "close:99",
+    ]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="handle path is Windows-only")
 def test_windows_stop_skips_a_handle_from_a_later_tick(
     monkeypatch,

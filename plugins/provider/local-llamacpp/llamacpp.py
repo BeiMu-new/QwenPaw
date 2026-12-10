@@ -1173,12 +1173,17 @@ class LlamaCppBackend(BinaryDownloads):
         record = self._read_server_record()
         if record is None:
             return
-        created_at = await self._verified_record_process(record)
-        if created_at is None:
-            return
         pid = record["pid"]
-        if before_restart is not None:
-            before_restart(pid)
+        # Nothing to stop if the port is free or the pid is already gone. Do
+        # this before opening a handle so a stale record cannot turn a normal
+        # start into "no pidfd is available".
+        if self._is_port_available(record["port"]):
+            return
+        if not isinstance(pid, int) or pid <= 0 or not pid_is_alive(pid):
+            return
+        # Bind the handle before checking identity. If the process exits and
+        # the pid is reused after the checks, a later open would point at the
+        # replacement and the stop would signal the wrong process.
         pidfd = None
         if os.name != "nt":
             pidfd = open_process_reference(pid)
@@ -1187,21 +1192,26 @@ class LlamaCppBackend(BinaryDownloads):
                     f"cannot stop pid {pid}: no pidfd is available on this host",
                 )
         try:
+            created_at = await self._verified_record_process(record)
+            if created_at is None:
+                return
+            if before_restart is not None:
+                before_restart(pid)
             await run_io(
                 stop_server_by_pid,
                 pid,
                 expected_started_at=created_at,
                 pidfd=pidfd,
             )
+            self._clear_server_record()
+            logger.info(
+                "Stopped the recorded llama.cpp server pid %s on port %s "
+                "before starting a new model",
+                pid,
+                record["port"],
+            )
         finally:
             close_process_reference(pidfd)
-        self._clear_server_record()
-        logger.info(
-            "Stopped the recorded llama.cpp server pid %s on port %s "
-            "before starting a new model",
-            pid,
-            record["port"],
-        )
 
     async def _try_adopt_recorded_server(
         self,
@@ -1231,16 +1241,11 @@ class LlamaCppBackend(BinaryDownloads):
             return None
         if requested_port is not None and requested_port != record["port"]:
             return None
-        created_at = await self._verified_record_creation_time(
-            record,
-            model_name,
-        )
-        if created_at is None:
-            return None
-
-        # Presence of the API is not success: the kernel can still refuse the
-        # call. Open the handle now and keep it, so the later stop signals the
-        # process that was verified instead of a number that may be reused.
+        # Open the handle *before* the identity checks. If the original
+        # process exits and its pid is reused after the checks, a handle opened
+        # later would name the new process. Holding the handle first means the
+        # subsequent stop or adoption signals the object that existed when the
+        # checks started, not whatever inherited the number.
         #
         # This is a short syscall and is deliberately *not* run through
         # ``run_io``: when the awaiting task is cancelled while ``run_io``
@@ -1257,6 +1262,18 @@ class LlamaCppBackend(BinaryDownloads):
                     record["pid"],
                 )
                 return None
+
+        try:
+            created_at = await self._verified_record_creation_time(
+                record,
+                model_name,
+            )
+        except BaseException:
+            close_process_reference(adopted_pidfd)
+            raise
+        if created_at is None:
+            close_process_reference(adopted_pidfd)
+            return None
 
         self._forget_adopted_server()
         self._adopted_pid = record["pid"]
