@@ -18,6 +18,8 @@ ConfigValue = TypeVar("ConfigValue", int, float)
 
 DEFAULT_GC_KEEP_COUNT = 20
 DEFAULT_GC_KEEP_DAYS = 7
+DEFAULT_GC_AUTO_ENABLED = True
+DEFAULT_GC_AUTO_MAX_REPO_MB = 2048
 DEFAULT_PRE_RESTORE_RETENTION_DAYS = 7
 DEFAULT_AUTO_DEBOUNCE_SECONDS = 1.5
 DEFAULT_TIMELINE_LIMIT = 20
@@ -36,6 +38,8 @@ DEFAULT_CONFIG = f"""\
 gc_keep_count = {DEFAULT_GC_KEEP_COUNT}
 gc_keep_days = {DEFAULT_GC_KEEP_DAYS}
 pre_restore_retention_days = {DEFAULT_PRE_RESTORE_RETENTION_DAYS}
+auto_enabled = true
+auto_max_repo_mb = {DEFAULT_GC_AUTO_MAX_REPO_MB}
 
 [auto]
 enabled = false

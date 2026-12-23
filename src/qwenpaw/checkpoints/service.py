@@ -21,6 +21,8 @@ from ..utils.io_utils import run_sync_io
 
 from .policy import (
     DEFAULT_AUTO_DEBOUNCE_SECONDS,
+    DEFAULT_GC_AUTO_ENABLED,
+    DEFAULT_GC_AUTO_MAX_REPO_MB,
     DEFAULT_GC_KEEP_COUNT,
     DEFAULT_GC_KEEP_DAYS,
     DEFAULT_MEMORY_QUIESCE_TIMEOUT,
@@ -253,6 +255,43 @@ class CheckpointService:
             minimum=1.0,
             maximum=600.0,
         )
+
+    @property
+    def gc_auto_enabled(self) -> bool:
+        return self.policy.boolean(
+            "gc",
+            "auto_enabled",
+            DEFAULT_GC_AUTO_ENABLED,
+        )
+
+    @property
+    def gc_auto_max_repo_mb(self) -> int:
+        return self.policy.number(
+            "gc",
+            "auto_max_repo_mb",
+            DEFAULT_GC_AUTO_MAX_REPO_MB,
+            minimum=1,
+            maximum=1_000_000,
+        )
+
+    def _gc_auto_limit_kb(self) -> int:
+        return self.gc_auto_max_repo_mb * 1024
+
+    def _maintenance_status_sync(self) -> dict[str, int | bool]:
+        size_kb = self.repository.repository_size_kb()
+        auto_enabled = self.gc_auto_enabled
+        return {
+            "maintenance_recommended": (
+                auto_enabled and size_kb > self._gc_auto_limit_kb()
+            ),
+            "repository_size_mb": (size_kb + 1023) // 1024,
+        }
+
+    async def maintenance_status(self) -> dict[str, int | bool]:
+        """Return repository size and whether auto GC is paused."""
+        async with self.maintenance_lock:
+            async with self.lock:
+                return await run_sync_io(self._maintenance_status_sync)
 
     # -- snapshot ---------------------------------------------------------
 
@@ -1097,6 +1136,7 @@ class CheckpointService:
         keep_count: int | None = None,
         keep_days: int | None = None,
         pre_restore_days: int | None = None,
+        automatic: bool = False,
     ) -> GcResult:
         """Delete collectible auto/pre-restore refs and run git gc."""
         async with self.maintenance_lock:
@@ -1112,6 +1152,7 @@ class CheckpointService:
                     keep_count,
                     keep_days,
                     pre_restore_days,
+                    automatic,
                 )
 
     @staticmethod
@@ -1147,6 +1188,7 @@ class CheckpointService:
         keep_count: int | None,
         keep_days: int | None,
         pre_restore_days: int | None,
+        automatic: bool = False,
     ) -> GcResult:
         resolved_count = (
             self.gc_keep_count if keep_count is None else keep_count
@@ -1227,19 +1269,45 @@ class CheckpointService:
             else:
                 keep_refs.append(ref)
 
-        if not dry_run and delete_refs:
-            commits_by_ref = {
-                record.ref: record.commit for record in scoped_records
-            }
-            commands = "".join(
-                f"delete {ref} {commits_by_ref[ref]}\n" for ref in delete_refs
-            )
-            self.repository.run_git(
-                "update-ref",
-                "--stdin",
-                input_text=commands,
-            )
-            self.repository.run_git("gc", "--auto")
+        if not dry_run:
+            # Validate the [gc] config before deleting any refs.
+            if automatic:
+                auto_gc_enabled = self.gc_auto_enabled
+                auto_gc_limit_kb = self._gc_auto_limit_kb()
+
+            if delete_refs:
+                commits_by_ref = {
+                    record.ref: record.commit for record in scoped_records
+                }
+                commands = "".join(
+                    f"delete {ref} {commits_by_ref[ref]}\n"
+                    for ref in delete_refs
+                )
+                self.repository.run_git(
+                    "update-ref",
+                    "--stdin",
+                    input_text=commands,
+                )
+
+            if automatic and delete_refs:
+                if not auto_gc_enabled:
+                    logger.info(
+                        "Skipping automatic checkpoint Git GC: "
+                        "disabled by config",
+                    )
+                else:
+                    size_kb = self.repository.repository_size_kb()
+                    if size_kb > auto_gc_limit_kb:
+                        logger.warning(
+                            "Skipping automatic checkpoint GC: repository is "
+                            "%d KiB (limit %d KiB)",
+                            size_kb,
+                            auto_gc_limit_kb,
+                        )
+                    else:
+                        self.repository.run_git("gc", "--auto")
+            elif delete_refs:
+                self.repository.run_git("gc", "--auto")
         return GcResult(
             deleted_refs=tuple(delete_refs),
             kept_refs=tuple(keep_refs),
