@@ -446,6 +446,62 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     expect(snap.fill).toBeUndefined();
   });
 
+  it("rejects a cycle that closes through a built-in tokens.css reference", () => {
+    // tokens.css: --app-focus-ring: var(--app-accent-text).
+    // A: accent-text -> fill, B: focus-ring literal, C: fill -> focus-ring.
+    for (const plugin of ["p-a", "p-b", "p-c"]) {
+      setPluginSdkDeclaration(plugin, {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+    }
+    window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+      "accent-text": { light: "var(--app-fill)", dark: "var(--app-fill)" },
+    });
+    window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+      "focus-ring": { light: "#2563eb", dark: "#1d4ed8" },
+    });
+    expect(() =>
+      window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+        fill: { light: "var(--app-focus-ring)", dark: "var(--app-focus-ring)" },
+      }),
+    ).toThrow(/circular var\(\) reference/);
+    const snap = chatExtensions.getThemeTokenSnapshot();
+    expect(snap["focus-ring"]?.pluginId).toBe("p-b");
+    expect(snap.fill).toBeUndefined();
+  });
+
+  it("rejects a cycle that runs through a var() fallback", () => {
+    // A: surface -> focus-ring (fallback form), B: surface literal,
+    // C: focus-ring -> surface.
+    for (const plugin of ["p-a", "p-b", "p-c"]) {
+      setPluginSdkDeclaration(plugin, {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+    }
+    window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+      surface: {
+        light: "var(--app-focus-ring, #fff)",
+        dark: "var(--app-focus-ring, #fff)",
+      },
+    });
+    window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+      surface: { light: "#fff", dark: "#fff" },
+    });
+    expect(() =>
+      window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+        "focus-ring": {
+          light: "var(--app-surface)",
+          dark: "var(--app-surface)",
+        },
+      }),
+    ).toThrow(/circular var\(\) reference/);
+    const snap = chatExtensions.getThemeTokenSnapshot();
+    expect(snap.surface?.pluginId).toBe("p-b");
+    expect(snap["focus-ring"]).toBeUndefined();
+  });
+
   function schemePair(
     scheme: "light" | "dark",
     reference: string,

@@ -23,6 +23,8 @@ import {
 } from "../registry/slotKeys";
 import { getPluginSdkDeclaration } from "../registry/pluginSdk";
 import {
+  BUILTIN_THEME_TOKEN_REFERENCES,
+  findThemeTokenReferences,
   trimShapeTokenValue,
   validateShapeThemeTokenValue,
 } from "../themeTokenValidation";
@@ -121,21 +123,21 @@ function assertSdkCapability(
   }
 }
 
-const THEME_VAR_REFERENCE_SOURCE = String.raw`var\(\s*--app-([a-z0-9-]+)\s*\)`;
-
 /**
  * Reject override sets that would leave the stylesheet with a circular
  * custom-property reference (`focus-ring → fill → focus-ring`).
  *
  * The rule is: the union of every registered override value — every stack
- * layer, not just the effective winner — plus the incoming set, per scheme,
- * must stay acyclic.  Checking the union (rather than only what is on top
- * right now) is what makes the rule hold for the whole lifecycle: stacking
- * overrides, `dispose()` of one layer and `disposeAll()` of a plugin only
- * remove edges from that union, so any state the page can render is a
- * subgraph of one that was already accepted and can never turn circular
- * later.  A lower layer such as `focus-ring → fill` stays visible to the
- * check even while a literal override on top hides it.
+ * layer, not just the effective winner — plus the built-in `tokens.css`
+ * references and the incoming set, per scheme, must stay acyclic.  Checking
+ * the union (rather than only what is on top right now) is what makes the
+ * rule hold for the whole lifecycle: stacking overrides, `dispose()` of one
+ * layer and `disposeAll()` of a plugin only remove edges from that union, so
+ * any state the page can render is a subgraph of one that was already
+ * accepted and can never turn circular later.  A lower layer such as
+ * `focus-ring → fill` stays visible to the check even while a literal
+ * override on top hides it, and a built-in default such as
+ * `--app-focus-ring: var(--app-accent-text)` is always part of the graph.
  */
 function assertThemeTokenReferenceAcyclic(
   pluginId: string,
@@ -144,21 +146,28 @@ function assertThemeTokenReferenceAcyclic(
   const registered = chatExtensions.getThemeTokenOverrideEntries();
   for (const scheme of ["light", "dark"] as const) {
     const edges = new Map<string, Set<string>>();
-    const addEdges = (token: string, value: string | undefined): void => {
-      if (typeof value !== "string") return;
-      const pattern = new RegExp(THEME_VAR_REFERENCE_SOURCE, "g");
-      for (const match of value.matchAll(pattern)) {
-        let targets = edges.get(token);
-        if (targets === undefined) {
-          targets = new Set<string>();
-          edges.set(token, targets);
-        }
-        targets.add(match[1]);
+    const addTargets = (token: string, targets: readonly string[]): void => {
+      if (targets.length === 0) return;
+      let bucket = edges.get(token);
+      if (bucket === undefined) {
+        bucket = new Set<string>();
+        edges.set(token, bucket);
+      }
+      for (const target of targets) bucket.add(target);
+    };
+    const addValue = (token: string, value: string | undefined): void => {
+      if (typeof value === "string") {
+        addTargets(token, findThemeTokenReferences(value));
       }
     };
-    for (const entry of registered) addEdges(entry.token, entry.value[scheme]);
+    for (const [token, targets] of Object.entries(
+      BUILTIN_THEME_TOKEN_REFERENCES,
+    )) {
+      addTargets(token, targets);
+    }
+    for (const entry of registered) addValue(entry.token, entry.value[scheme]);
     for (const [token, value] of Object.entries(incoming)) {
-      addEdges(token, value?.[scheme]);
+      addValue(token, value?.[scheme]);
     }
     const visiting = new Set<string>();
     const visited = new Set<string>();

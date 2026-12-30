@@ -200,6 +200,37 @@ const SHADOW_TOKEN_NAMES: ReadonlySet<string> = new Set(
   Object.values(SHAPE_SHADOW_THEME_TOKENS),
 );
 
+/**
+ * Built-in `var()` references between the overridable colour roles declared
+ * in `console/src/styles/tokens.css` (light and dark blocks combined).  An
+ * override replaces one role's declaration; every other role keeps its
+ * built-in value, so these edges are always possible in the effective graph
+ * and the cycle check has to include them too.  Kept in sync with the
+ * stylesheet by `themeTokenValidation.test.ts`.
+ */
+export const BUILTIN_THEME_TOKEN_REFERENCES: Readonly<
+  Record<string, readonly string[]>
+> = {
+  "accent-active": ["accent"],
+  "accent-border": ["accent"],
+  "accent-faint": ["accent"],
+  "accent-ring": ["accent"],
+  "accent-soft": ["accent"],
+  "accent-soft-hover": ["accent-hover"],
+  "accent-text": ["accent"],
+  "focus-ring": ["accent-text"],
+};
+
+/**
+ * Every `--app-<role>` name referenced by a value, including `var()` calls
+ * that carry a fallback (`var(--app-focus-ring, #fff)`).  A fallback
+ * reference still participates in the cycle check.
+ */
+export function findThemeTokenReferences(value: string): string[] {
+  const pattern = /var\(\s*--app-([a-z0-9-]+)\s*(?:,|\))/g;
+  return Array.from(value.matchAll(pattern), (match) => match[1]);
+}
+
 /** Strip only the ASCII spaces CSS treats as whitespace around a value. */
 export function trimShapeTokenValue(value: string): string {
   return value.replace(/^[ \t]+|[ \t]+$/g, "");
@@ -274,12 +305,20 @@ function parseColourArguments(body: string): ParsedColourArguments | null {
   return { tokens: [...main, ...alpha], comma: false };
 }
 
-function isColourComponent(token: string, allowAngle = false): boolean {
+function isColourComponent(token: string): boolean {
   if (token.toLowerCase() === "none") return true;
+  return COLOUR_NUMBER.test(token) || COLOUR_PERCENTAGE.test(token);
+}
+
+/**
+ * Hue channels (modern hsl()'s first argument and oklch()'s third) accept a
+ * number or an angle only — a percentage is not valid there.
+ */
+function isHueComponent(token: string): boolean {
   return (
+    token.toLowerCase() === "none" ||
     COLOUR_NUMBER.test(token) ||
-    COLOUR_PERCENTAGE.test(token) ||
-    (allowAngle && COLOUR_ANGLE.test(token))
+    COLOUR_ANGLE.test(token)
   );
 }
 
@@ -331,7 +370,7 @@ function isColourFunction(value: string): boolean {
   if (name === "hsl" || name === "hsla") {
     if (comma) return isLegacyHsl(tokens);
     return (
-      isColourComponent(tokens[0], true) &&
+      isHueComponent(tokens[0]) &&
       tokens.slice(1).every((token) => isColourComponent(token))
     );
   }
@@ -342,7 +381,7 @@ function isColourFunction(value: string): boolean {
   return (
     isColourComponent(tokens[0]) &&
     isColourComponent(tokens[1]) &&
-    isColourComponent(tokens[2], true) &&
+    isHueComponent(tokens[2]) &&
     (tokens.length < 4 || isColourComponent(tokens[3]))
   );
 }

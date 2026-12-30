@@ -1,10 +1,15 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  COLOUR_THEME_TOKENS,
   SHAPE_COLOUR_THEME_TOKENS,
   SHAPE_LENGTH_THEME_TOKENS,
   SHAPE_SHADOW_THEME_TOKENS,
 } from "./registry/slotKeys";
 import {
+  BUILTIN_THEME_TOKEN_REFERENCES,
+  findThemeTokenReferences,
   trimShapeTokenValue,
   validateShapeThemeTokenValue,
 } from "./themeTokenValidation";
@@ -77,6 +82,19 @@ describe("validateShapeThemeTokenValue", () => {
       "var(--app-focus-ring)",
     ]) {
       expect(validateShapeThemeTokenValue("focus-ring", value)).not.toBeNull();
+    }
+  });
+
+  it("rejects percentage hues in modern hsl() and oklch()", () => {
+    for (const value of [
+      "hsl(50% 60% 50%)",
+      "hsla(25% 50% 50% / 0.5)",
+      "oklch(70% 0.12 50%)",
+    ]) {
+      expect(validateShapeThemeTokenValue("focus-ring", value)).not.toBeNull();
+    }
+    for (const value of ["hsl(50deg 60% 50%)", "oklch(70% 0.12 50deg)"]) {
+      expect(validateShapeThemeTokenValue("focus-ring", value)).toBeNull();
     }
   });
 
@@ -198,5 +216,44 @@ describe("validateShapeThemeTokenValue", () => {
     ]) {
       expect(validateShapeThemeTokenValue("radius", value)).not.toBeNull();
     }
+  });
+
+  it("collects var() references including fallbacks", () => {
+    expect(findThemeTokenReferences("var(--app-accent)")).toEqual(["accent"]);
+    expect(findThemeTokenReferences("var(--app-focus-ring, #fff)")).toEqual([
+      "focus-ring",
+    ]);
+    expect(
+      findThemeTokenReferences("var(--app-accent, var(--app-fill))"),
+    ).toEqual(["accent", "fill"]);
+    expect(findThemeTokenReferences("#fff")).toEqual([]);
+  });
+
+  it("keeps the built-in reference table in sync with tokens.css", () => {
+    const css = readFileSync(
+      join(process.cwd(), "src", "styles", "tokens.css"),
+      "utf8",
+    );
+    const colourRoles = new Set<string>(Object.values(COLOUR_THEME_TOKENS));
+    const expected: Record<string, string[]> = {};
+    for (const match of css.matchAll(/--app-([a-z0-9-]+)\s*:\s*([^;]+);/g)) {
+      const name = match[1];
+      if (!colourRoles.has(name)) continue;
+      const refs = findThemeTokenReferences(match[2]);
+      if (refs.length === 0) continue;
+      const bucket = (expected[name] ??= []);
+      for (const target of refs) {
+        if (!bucket.includes(target)) bucket.push(target);
+      }
+    }
+    const actual: Record<string, string[]> = {};
+    for (const [token, targets] of Object.entries(
+      BUILTIN_THEME_TOKEN_REFERENCES,
+    )) {
+      actual[token] = [...targets];
+    }
+    for (const bucket of Object.values(expected)) bucket.sort();
+    for (const bucket of Object.values(actual)) bucket.sort();
+    expect(actual).toEqual(expected);
   });
 });
