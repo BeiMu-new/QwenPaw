@@ -588,6 +588,36 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     d.dispose();
   });
 
+  it.each(["VAR(--app-focus-ring)", "VaR(--app-focus-ring, #fff)"])(
+    "finds a mixed-case var() function name in a cycle (%s)",
+    (reference) => {
+      for (const plugin of ["p-a", "p-b"]) {
+        setPluginSdkDeclaration(plugin, {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+      }
+      setPluginSdkDeclaration("p-c", {
+        version: "1.3.0",
+        capabilities: ["themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+        surface: { light: reference, dark: reference },
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        surface: { light: "#2563eb", dark: "#93c5fd" },
+      });
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+          "focus-ring": {
+            light: "var(--app-surface)",
+            dark: "var(--app-surface)",
+          },
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
   function schemePair(
     scheme: "light" | "dark",
     reference: string,

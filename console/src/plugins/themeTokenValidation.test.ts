@@ -227,6 +227,14 @@ describe("validateShapeThemeTokenValue", () => {
       findThemeTokenReferences("var(--app-accent, var(--app-fill))"),
     ).toEqual(["accent", "fill"]);
     expect(findThemeTokenReferences("#fff")).toEqual([]);
+    // CSS function names are case-insensitive, custom properties are not.
+    expect(findThemeTokenReferences("VAR(--app-focus-ring)")).toEqual([
+      "focus-ring",
+    ]);
+    expect(findThemeTokenReferences("VaR(--app-focus-ring, #fff)")).toEqual([
+      "focus-ring",
+    ]);
+    expect(findThemeTokenReferences("var(--app-Focus-ring)")).toEqual([]);
   });
 
   it("keeps the built-in reference table in sync with tokens.css", () => {

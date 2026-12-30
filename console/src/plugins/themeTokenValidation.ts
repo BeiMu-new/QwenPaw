@@ -227,10 +227,12 @@ export const BUILTIN_THEME_TOKEN_REFERENCES: Readonly<
 /**
  * Every `--app-<role>` name referenced by a value, including `var()` calls
  * that carry a fallback (`var(--app-focus-ring, #fff)`).  A fallback
- * reference still participates in the cycle check.
+ * reference still participates in the cycle check.  CSS function names are
+ * case-insensitive (`VAR(`, `VaR(`), while custom-property names are
+ * case-sensitive — so only the `var` part accepts case variants.
  */
 export function findThemeTokenReferences(value: string): string[] {
-  const pattern = /var\(\s*--app-([a-z0-9-]+)\s*(?:,|\))/g;
+  const pattern = /[Vv][Aa][Rr]\(\s*--app-([a-z0-9-]+)\s*(?:,|\))/g;
   return Array.from(value.matchAll(pattern), (match) => match[1]);
 }
 
