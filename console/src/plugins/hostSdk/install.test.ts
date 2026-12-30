@@ -502,6 +502,29 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     expect(snap["focus-ring"]).toBeUndefined();
   });
 
+  it("allows a legacy plugin that overrides a built-in chain together", () => {
+    // SDK 1.2.0 plugin, themeTokens only: accent -> accent-text plus a
+    // literal accent-text in the same registration.  The literal covers the
+    // built-in accent-text -> accent reference, so this is not a cycle and
+    // must stay accepted.
+    setPluginSdkDeclaration("legacy", {
+      version: "1.2.0",
+      capabilities: ["themeTokens"],
+    });
+    const d = window.QwenPaw.chat!.theme.overrideTokens("legacy", {
+      accent: {
+        light: "var(--app-accent-text)",
+        dark: "var(--app-accent-text)",
+      },
+      "accent-text": { light: "#2563eb", dark: "#93c5fd" },
+    });
+    const snap = chatExtensions.getThemeTokenSnapshot();
+    expect(snap.accent?.value.light).toBe("var(--app-accent-text)");
+    expect(snap["accent-text"]?.value.light).toBe("#2563eb");
+    d.dispose();
+    expect(chatExtensions.getThemeTokenSnapshot().accent).toBeUndefined();
+  });
+
   function schemePair(
     scheme: "light" | "dark",
     reference: string,

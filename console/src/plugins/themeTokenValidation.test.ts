@@ -2,10 +2,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
-  COLOUR_THEME_TOKENS,
   SHAPE_COLOUR_THEME_TOKENS,
   SHAPE_LENGTH_THEME_TOKENS,
   SHAPE_SHADOW_THEME_TOKENS,
+  SHAPE_THEME_TOKENS,
 } from "./registry/slotKeys";
 import {
   BUILTIN_THEME_TOKEN_REFERENCES,
@@ -234,11 +234,11 @@ describe("validateShapeThemeTokenValue", () => {
       join(process.cwd(), "src", "styles", "tokens.css"),
       "utf8",
     );
-    const colourRoles = new Set<string>(Object.values(COLOUR_THEME_TOKENS));
+    const shapeRoles = new Set<string>(Object.values(SHAPE_THEME_TOKENS));
     const expected: Record<string, string[]> = {};
     for (const match of css.matchAll(/--app-([a-z0-9-]+)\s*:\s*([^;]+);/g)) {
       const name = match[1];
-      if (!colourRoles.has(name)) continue;
+      if (!shapeRoles.has(name)) continue;
       const refs = findThemeTokenReferences(match[2]);
       if (refs.length === 0) continue;
       const bucket = (expected[name] ??= []);
