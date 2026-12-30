@@ -201,20 +201,26 @@ const SHADOW_TOKEN_NAMES: ReadonlySet<string> = new Set(
 );
 
 /**
- * Built-in `var()` references on the new shape roles declared in
- * `console/src/styles/tokens.css` (light and dark blocks combined).  These
- * edges are always possible in the effective graph (an override on one role
- * leaves the others at their built-in value), so the cycle check includes
- * them.  Only the new Group 2 roles are listed: the existing 37 colour roles
- * keep their historical behaviour — a legacy plugin may override a whole
- * built-in chain with literals (e.g. `accent: var(--app-accent-text)` plus
- * `accent-text: #2563eb`), which is not a cycle — so their built-in
- * references must not be folded into the graph.  Kept in sync with the
- * stylesheet by `themeTokenValidation.test.ts`.
+ * Built-in `var()` references between the overridable colour roles declared
+ * in `console/src/styles/tokens.css` (light and dark blocks combined).  An
+ * override replaces one role's declaration; every other role keeps its
+ * built-in value, so these edges are always possible in the effective graph
+ * and the cycle check has to include them too.  The rejection rule built on
+ * top of this table is limited to cycles that contain a new Group 2 colour
+ * role (see `assertThemeTokenReferenceAcyclic`), so keeping the full built-in
+ * information does not narrow the historical behaviour of the 37 old roles.
+ * Kept in sync with the stylesheet by `themeTokenValidation.test.ts`.
  */
 export const BUILTIN_THEME_TOKEN_REFERENCES: Readonly<
   Record<string, readonly string[]>
 > = {
+  "accent-active": ["accent"],
+  "accent-border": ["accent"],
+  "accent-faint": ["accent"],
+  "accent-ring": ["accent"],
+  "accent-soft": ["accent"],
+  "accent-soft-hover": ["accent-hover"],
+  "accent-text": ["accent"],
   "focus-ring": ["accent-text"],
 };
 

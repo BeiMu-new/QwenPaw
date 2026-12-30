@@ -525,6 +525,69 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     expect(chatExtensions.getThemeTokenSnapshot().accent).toBeUndefined();
   });
 
+  it("rejects a mixed cycle that reaches a G2 role through the built-in chain", () => {
+    // A: accent -> fill, B: focus-ring literal, C: fill -> focus-ring.
+    // After B is disposed: focus-ring -> accent-text -> accent -> fill -> focus-ring.
+    for (const plugin of ["p-a", "p-b", "p-c"]) {
+      setPluginSdkDeclaration(plugin, {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+    }
+    window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+      accent: { light: "var(--app-fill)", dark: "var(--app-fill)" },
+    });
+    window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+      "focus-ring": { light: "#2563eb", dark: "#1d4ed8" },
+    });
+    expect(() =>
+      window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+        fill: { light: "var(--app-focus-ring)", dark: "var(--app-focus-ring)" },
+      }),
+    ).toThrow(/circular var\(\) reference/);
+  });
+
+  it("rejects a mixed cycle through a literal accent-text override", () => {
+    // A: accent -> fill, B: accent-text literal, C: fill -> accent-text.
+    for (const plugin of ["p-a", "p-b", "p-c"]) {
+      setPluginSdkDeclaration(plugin, {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+    }
+    window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+      accent: { light: "var(--app-fill)", dark: "var(--app-fill)" },
+    });
+    window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+      "accent-text": { light: "#2563eb", dark: "#93c5fd" },
+    });
+    expect(() =>
+      window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+        fill: {
+          light: "var(--app-accent-text)",
+          dark: "var(--app-accent-text)",
+        },
+      }),
+    ).toThrow(/circular var\(\) reference/);
+  });
+
+  it("allows an old-role-only reference chain without a G2 role", () => {
+    setPluginSdkDeclaration("legacy-chain", {
+      version: "1.2.0",
+      capabilities: ["themeTokens"],
+    });
+    const d = window.QwenPaw.chat!.theme.overrideTokens("legacy-chain", {
+      accent: {
+        light: "var(--app-accent-text)",
+        dark: "var(--app-accent-text)",
+      },
+    });
+    expect(chatExtensions.getThemeTokenSnapshot().accent?.value.light).toBe(
+      "var(--app-accent-text)",
+    );
+    d.dispose();
+  });
+
   function schemePair(
     scheme: "light" | "dark",
     reference: string,

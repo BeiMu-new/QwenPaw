@@ -18,6 +18,7 @@ import { combineDisposables } from "../registry/types";
 import {
   ChatScalar,
   EXTENDED_THEME_TOKENS,
+  SHAPE_COLOUR_THEME_TOKENS,
   SHAPE_THEME_TOKENS,
   ThemeTokens,
 } from "../registry/slotKeys";
@@ -124,20 +125,64 @@ function assertSdkCapability(
 }
 
 /**
+ * Find a cycle that starts and ends at `start` in the reference graph, or
+ * null when `start` is not on a cycle.
+ */
+function findCycleThrough(
+  start: string,
+  edges: ReadonlyMap<string, ReadonlySet<string>>,
+): string[] | null {
+  const direct = edges.get(start);
+  if (direct === undefined) return null;
+  const parent = new Map<string, string>();
+  const queue: string[] = [];
+  for (const next of direct) {
+    if (next === start) return [start, start];
+    if (!parent.has(next)) {
+      parent.set(next, start);
+      queue.push(next);
+    }
+  }
+  for (let index = 0; index < queue.length; index += 1) {
+    const node = queue[index];
+    for (const next of edges.get(node) ?? []) {
+      if (next === start) {
+        const path = [node];
+        let cursor = node;
+        while (cursor !== start) {
+          cursor = parent.get(cursor) ?? start;
+          path.unshift(cursor);
+        }
+        path.push(start);
+        return path;
+      }
+      if (!parent.has(next)) {
+        parent.set(next, node);
+        queue.push(next);
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Reject override sets that would leave the stylesheet with a circular
  * custom-property reference (`focus-ring → fill → focus-ring`).
  *
- * The rule is: the union of every registered override value — every stack
- * layer, not just the effective winner — plus the built-in `tokens.css`
- * references and the incoming set, per scheme, must stay acyclic.  Checking
- * the union (rather than only what is on top right now) is what makes the
- * rule hold for the whole lifecycle: stacking overrides, `dispose()` of one
- * layer and `disposeAll()` of a plugin only remove edges from that union, so
- * any state the page can render is a subgraph of one that was already
- * accepted and can never turn circular later.  A lower layer such as
- * `focus-ring → fill` stays visible to the check even while a literal
- * override on top hides it, and a built-in default such as
- * `--app-focus-ring: var(--app-accent-text)` is always part of the graph.
+ * Graph: the union of every registered override value — every stack layer,
+ * not just the effective winner — plus the built-in `tokens.css` references
+ * and the incoming set, per scheme.  Checking the union (rather than only
+ * what is on top right now) makes the rule hold for the whole lifecycle:
+ * stacking overrides, `dispose()` of one layer and `disposeAll()` of a
+ * plugin only remove edges from that union, so any state the page can render
+ * is a subgraph of one that was already accepted.
+ *
+ * Rule: only cycles that contain at least one new Group 2 colour role are
+ * rejected.  A chain made purely of the original 37 roles keeps its
+ * historical behaviour — a legacy plugin may override both ends of a
+ * built-in chain together (e.g. `accent: var(--app-accent-text)` with
+ * `accent-text: #2563eb`) — and must not be rejected just because the graph
+ * can walk from a Group 2 role into an old-role cycle.
  */
 function assertThemeTokenReferenceAcyclic(
   pluginId: string,
@@ -169,28 +214,16 @@ function assertThemeTokenReferenceAcyclic(
     for (const [token, value] of Object.entries(incoming)) {
       addValue(token, value?.[scheme]);
     }
-    const visiting = new Set<string>();
-    const visited = new Set<string>();
-    const stack: string[] = [];
-    const visit = (token: string): void => {
-      if (visited.has(token)) return;
-      if (visiting.has(token)) {
-        const cycle = [...stack.slice(stack.indexOf(token)), token];
-        throw new Error(
-          `[QwenPaw] chat.theme.overrideTokens: token "${token}" from plugin "${pluginId}" ` +
-            `introduces a circular var() reference (${scheme}): ${cycle.join(
-              " -> ",
-            )}.`,
-        );
-      }
-      visiting.add(token);
-      stack.push(token);
-      for (const target of edges.get(token) ?? []) visit(target);
-      stack.pop();
-      visiting.delete(token);
-      visited.add(token);
-    };
-    for (const token of edges.keys()) visit(token);
+    for (const role of Object.values(SHAPE_COLOUR_THEME_TOKENS)) {
+      const cycle = findCycleThrough(role, edges);
+      if (cycle === null) continue;
+      throw new Error(
+        `[QwenPaw] chat.theme.overrideTokens: plugin "${pluginId}" ` +
+          `introduces a circular var() reference (${scheme}): ${cycle.join(
+            " -> ",
+          )}.`,
+      );
+    }
   }
 }
 
