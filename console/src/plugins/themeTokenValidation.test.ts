@@ -344,6 +344,40 @@ describe("validateShapeThemeTokenValue", () => {
     ).toEqual(["text", "fill"]);
   });
 
+  it("collects every property a combined style() query reads", () => {
+    expect(
+      findThemeTokenReferences(
+        "if(style((--app-text) and (--app-fill)): #2468ac)",
+      ),
+    ).toEqual(["text", "fill"]);
+    expect(
+      findThemeTokenReferences(
+        "if(style((--app-fill) and (--app-text)): #2468ac)",
+      ),
+    ).toEqual(["fill", "text"]);
+    expect(
+      findThemeTokenReferences("if(style(not (--app-fill: red)): #2468ac)"),
+    ).toEqual(["fill"]);
+    expect(
+      findThemeTokenReferences(
+        "if(style((--app-text) or (--app-fill: red)): #2468ac)",
+      ),
+    ).toEqual(["text", "fill"]);
+  });
+
+  it("ignores style() inside a supports() declaration", () => {
+    expect(
+      findThemeTokenReferences(
+        "if(supports(--flag: style(--app-focus-ring)): #2468ac)",
+      ),
+    ).toEqual([]);
+    expect(
+      findThemeTokenReferences(
+        "if(supports((--flag: style(--app-focus-ring))) and style(--app-text): #2468ac)",
+      ),
+    ).toEqual(["text"]);
+  });
+
   it("ignores style() tokens that are not if() condition queries", () => {
     // A branch value is plain tokens, even when it spells style(...).
     expect(

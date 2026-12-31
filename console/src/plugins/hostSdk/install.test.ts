@@ -807,6 +807,105 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     },
   );
 
+  it.each(["light", "dark"] as const)(
+    "rejects a cycle through a combined style() query (%s)",
+    (scheme) => {
+      // Both `(--app-text)` and `(--app-fill)` are read by the query.
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(style((--app-text) and (--app-fill)): #2468ac)",
+          "#345678",
+        ),
+      });
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+          fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "rejects a cycle through a negated style() query (%s)",
+    (scheme) => {
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(style(not (--app-fill: red)): #2468ac)",
+          "#345678",
+        ),
+      });
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+          fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "ignores style() inside a supports() declaration in an if() condition (%s)",
+    (scheme) => {
+      // `style(--app-focus-ring)` is the declaration value compared by
+      // supports(), not a style query; accent -> surface stays acyclic.
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      const d = window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(supports(--flag: style(--app-focus-ring)): #2468ac)",
+          "#345678",
+        ),
+        accent: schemePair(scheme, "var(--app-surface)", "#345678"),
+      });
+      expect(chatExtensions.getThemeTokenSnapshot().accent?.value[scheme]).toBe(
+        "var(--app-surface)",
+      );
+      d.dispose();
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "still reads the style() query beside a supports() test (%s)",
+    (scheme) => {
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      const d = window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(supports((--flag: style(--app-focus-ring))) and style(--app-text): #2468ac)",
+          "#345678",
+        ),
+        accent: schemePair(scheme, "var(--app-surface)", "#345678"),
+      });
+      expect(chatExtensions.getThemeTokenSnapshot().accent?.value[scheme]).toBe(
+        "var(--app-surface)",
+      );
+      d.dispose();
+    },
+  );
+
   it("accepts acyclic if(style()) values on legacy roles", () => {
     setPluginSdkDeclaration("p-legacy", {
       version: "1.2.0",

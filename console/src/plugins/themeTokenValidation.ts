@@ -284,12 +284,13 @@ function nextTokenIndex(tokens: CSSToken[], index: number): number {
  * `--app-fill`), and `#var(` / `x\+var(` are a hash token and another
  * function name rather than `var()`.  A conditional value also depends on the
  * properties its `if()` condition reads through `style()` queries
- * (`if(style(--app-fill): #2468ac)` and the parenthesised
- * `if(style((--app-fill)): #2468ac)`); a `style()` in a branch value or
- * inside another `style()`'s comparison text is not a query.  Custom-property
- * names are case-sensitive, so `var(--app-Fill)` matches nothing.  Fallbacks
- * and `if()` branches stay in the token stream, so a nested reference still
- * participates in the cycle check.
+ * (`if(style(--app-fill): #2468ac)`, `style((--app-text) and (--app-fill))`,
+ * `style(not (--app-fill: red))`); a `style()` in a branch value, inside
+ * another `style()`'s comparison text, or inside a `supports()` declaration
+ * is not a query.  Custom-property names are case-sensitive, so
+ * `var(--app-Fill)` matches nothing.  Fallbacks and `if()` branches stay in
+ * the token stream, so a nested reference still participates in the cycle
+ * check.
  */
 export function findThemeTokenReferences(value: string): string[] {
   const tokens = tokenize({ css: value });
@@ -319,64 +320,167 @@ export function findThemeTokenReferences(value: string): string[] {
   return references;
 }
 
-/**
- * The custom property a `style()` query names, skipping the parentheses CSS
- * allows around it (`style((--app-fill))`).
- */
-function styleQueryProperty(tokens: CSSToken[], index: number): string | null {
-  let cursor = index;
-  while (cursor < tokens.length) {
+/** Index of the `)` closing the function or `(` at `index`; the end if none. */
+function matchingCloseParen(tokens: CSSToken[], index: number): number {
+  let depth = 1;
+  for (let cursor = index + 1; cursor < tokens.length; cursor += 1) {
     const token = tokens[cursor];
-    if (isTokenWhiteSpaceOrComment(token) || isTokenOpenParen(token)) {
+    if (isTokenFunction(token) || isTokenOpenParen(token)) depth += 1;
+    else if (isTokenCloseParen(token)) {
+      depth -= 1;
+      if (depth === 0) return cursor;
+    }
+  }
+  return tokens.length;
+}
+
+/**
+ * Collect the custom property a parenthesised style test reads: both
+ * `(--app-fill)` and `(--app-fill: red)` name `--app-fill`, and the text
+ * after `:` is a comparison value rather than further queries.  Returns the
+ * index just past the closing `)`.
+ */
+function collectStyleTest(
+  tokens: CSSToken[],
+  openIndex: number,
+  addReference: (name: string) => void,
+): number {
+  const close = matchingCloseParen(tokens, openIndex);
+  let cursor = openIndex + 1;
+  while (cursor < close) {
+    const token = tokens[cursor];
+    if (isTokenWhiteSpaceOrComment(token)) {
       cursor += 1;
       continue;
     }
-    return isTokenIdent(token) ? token[4].value : null;
+    if (isTokenOpenParen(token)) {
+      // A group inside the test, e.g. `((--app-fill))`.
+      collectStyleTest(tokens, cursor, addReference);
+      break;
+    }
+    if (isTokenFunction(token)) {
+      cursor = matchingCloseParen(tokens, cursor) + 1;
+      continue;
+    }
+    if (isTokenIdent(token)) {
+      if (token[4].value.toLowerCase() === "not") {
+        cursor += 1;
+        continue;
+      }
+      addReference(token[4].value);
+      break;
+    }
+    break;
   }
-  return null;
+  return close + 1;
+}
+
+/** Skip the `: value` text of a bare style test up to `and` / `or`. */
+function skipStyleComparisonValue(
+  tokens: CSSToken[],
+  index: number,
+  end: number,
+): number {
+  let depth = 0;
+  let cursor = index;
+  while (cursor < end) {
+    const token = tokens[cursor];
+    if (isTokenFunction(token) || isTokenOpenParen(token)) {
+      depth += 1;
+    } else if (isTokenCloseParen(token)) {
+      if (depth === 0) return cursor;
+      depth -= 1;
+    } else if (depth === 0 && isTokenIdent(token)) {
+      const lower = token[4].value.toLowerCase();
+      if (lower === "and" || lower === "or") return cursor;
+    }
+    cursor += 1;
+  }
+  return cursor;
+}
+
+/**
+ * Collect the properties a `style()` query reads.  Its arguments are a
+ * boolean expression: `(--app-text) and (--app-fill)`, `not (--app-fill:
+ * red)`, or a bare `--app-fill`; every test names one custom property.
+ */
+function collectStyleQueryProperties(
+  tokens: CSSToken[],
+  styleIndex: number,
+  addReference: (name: string) => void,
+): void {
+  const end = matchingCloseParen(tokens, styleIndex);
+  let cursor = styleIndex + 1;
+  while (cursor < end) {
+    const token = tokens[cursor];
+    if (isTokenWhiteSpaceOrComment(token)) {
+      cursor += 1;
+      continue;
+    }
+    if (isTokenOpenParen(token)) {
+      cursor = collectStyleTest(tokens, cursor, addReference);
+      continue;
+    }
+    if (isTokenFunction(token)) {
+      cursor = matchingCloseParen(tokens, cursor) + 1;
+      continue;
+    }
+    if (!isTokenIdent(token)) {
+      cursor += 1;
+      continue;
+    }
+    const name = token[4].value;
+    const lower = name.toLowerCase();
+    if (lower === "not" || lower === "and" || lower === "or") {
+      cursor += 1;
+      continue;
+    }
+    addReference(name);
+    const next = nextTokenIndex(tokens, cursor + 1);
+    if (next < end && isTokenColon(tokens[next])) {
+      cursor = skipStyleComparisonValue(tokens, next + 1, end);
+    } else {
+      cursor += 1;
+    }
+  }
 }
 
 /**
  * `style()` only queries a custom property in the condition part of an
  * `if()`: a `style()` in a branch value (`if(style(--a): red; else:
- * style(--b))`) and one nested inside another `style()`'s comparison text
- * (`style(--a: style(--b))`) are plain tokens, not dependencies.
+ * style(--b))`), one nested inside another `style()`'s comparison text
+ * (`style(--a: style(--b))`) or one inside a `supports()` declaration
+ * (`supports(--flag: style(--x))`) is plain text, not a dependency.
  */
 function collectIfStyleQueryReferences(
   tokens: CSSToken[],
   ifIndex: number,
   addReference: (name: string) => void,
 ): void {
-  let depth = 1;
+  const end = matchingCloseParen(tokens, ifIndex);
+  let depth = 0;
   let inCondition = true;
-  const openFunctions: string[] = [];
-  for (
-    let index = ifIndex + 1;
-    index < tokens.length && depth > 0;
-    index += 1
-  ) {
+  for (let index = ifIndex + 1; index < end; index += 1) {
     const token = tokens[index];
     if (isTokenFunction(token)) {
       const name = token[4].value.toLowerCase();
-      if (name === "style" && inCondition && !openFunctions.includes("style")) {
-        const property = styleQueryProperty(tokens, index + 1);
-        if (property !== null) addReference(property);
+      if (inCondition && name === "style") {
+        collectStyleQueryProperties(tokens, index, addReference);
       }
-      openFunctions.push(name);
-      depth += 1;
+      // supports() declarations, media() queries and every other function
+      // region are text for us: a style() inside them is not a query.
+      index = matchingCloseParen(tokens, index);
       continue;
     }
     if (isTokenOpenParen(token)) {
-      openFunctions.push("");
       depth += 1;
       continue;
     }
     if (isTokenCloseParen(token)) {
       depth -= 1;
-      if (depth > 0) openFunctions.pop();
       continue;
     }
-    if (depth === 1) {
+    if (depth === 0) {
       if (isTokenColon(token)) inCondition = false;
       else if (isTokenSemicolon(token)) inCondition = true;
     }
