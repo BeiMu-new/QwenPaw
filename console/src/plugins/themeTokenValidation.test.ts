@@ -642,6 +642,78 @@ describe("validateShapeThemeTokenValue", () => {
     }
   });
 
+  it("keeps if() branch boundaries inside bracketed blocks", () => {
+    const rows: Array<[string, string[]]> = [
+      [
+        "if(not style(1 = if(style(--app-text): [;] var(--app-fill))): #2468ac)",
+        ["text", "fill"],
+      ],
+      [
+        "if(not style(1 = if(style(--app-text): [a;b] if(style(--app-state-active-bg): 1))): #2468ac)",
+        ["text", "state-active-bg"],
+      ],
+      [
+        "if(not style(1 = if(style(--app-text): [;var(--app-fill)])): #2468ac)",
+        ["text", "fill"],
+      ],
+      [
+        "if(not style(--app-text: if(style(--app-text): [a;b] var(--missing, var(--app-fill)))): #2468ac)",
+        ["text", "text", "fill"],
+      ],
+      [
+        "if(not style(1 = if(style(--app-text): {a;b} var(--app-fill); else: 2)): #2468ac)",
+        ["text", "fill"],
+      ],
+      [
+        "if(not style(1 = if(style(--app-text): [;] var(--app-text-secondary))): #2468ac)",
+        ["text", "text-secondary"],
+      ],
+      [
+        "if(not style(1 = if(style(--app-text): [;] --app-fill)): #2468ac)",
+        ["text"],
+      ],
+      [
+        "if(not style(1 = if(style(--app-text: red): [x;y]; else: var(--app-fill))): #2468ac)",
+        ["text", "fill"],
+      ],
+    ];
+    for (const [value, expected] of rows) {
+      expect(findThemeTokenReferences(value)).toEqual(expected);
+    }
+  });
+
+  it("ignores unknown tests and non-evaluated boolean terms", () => {
+    const rows: Array<[string, string[]]> = [
+      ["if(style((foo: --app-fill) or (--app-text)): #2468ac)", ["text"]],
+      [
+        "if(style((foo: (--app-state-active-bg)) or (--app-text)): #2468ac)",
+        ["text"],
+      ],
+      ["if(style((foo: --app-focus-ring) or (--app-text)): #2468ac)", ["text"]],
+      ["if(style((foo: var(--app-fill)) or (--app-text)): #2468ac)", ["text"]],
+      ["if(style((--app-fill red) or (--app-text)): #2468ac)", ["text"]],
+      ["if(style(([--app-fill]) or (--app-text)): #2468ac)", ["text"]],
+      ["if(style((not --app-fill) or (--app-text)): #2468ac)", ["text"]],
+      ["if(style(([--app-focus-ring]) or (--app-text)): #2468ac)", ["text"]],
+      ["if(style((--app-fill) or (--app-text)): #2468ac)", ["fill", "text"]],
+      [
+        "if(style((not (--app-fill)) or (--app-text)): #2468ac)",
+        ["fill", "text"],
+      ],
+      [
+        "if(style((--app-fill: red) or (--app-text)): #2468ac)",
+        ["fill", "text"],
+      ],
+      [
+        "if(style(([x:y] = --app-fill) or (--app-text)): #2468ac)",
+        ["fill", "text"],
+      ],
+    ];
+    for (const [value, expected] of rows) {
+      expect(findThemeTokenReferences(value)).toEqual(expected);
+    }
+  });
+
   it("keeps #var() and escaped function names out of the references", () => {
     // `#var` is a hash token; `x\+var` is a function named "x+var".
     expect(

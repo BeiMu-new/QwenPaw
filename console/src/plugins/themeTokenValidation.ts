@@ -407,15 +407,18 @@ function collectIfReferences(
 ): void {
   const close = matchingCloseParen(tokens, ifIndex);
   let segmentStart = ifIndex + 1;
-  let depth = 0;
-  for (let index = ifIndex + 1; index < close; index += 1) {
+  let index = ifIndex + 1;
+  while (index < close) {
     const token = tokens[index];
-    if (isTokenFunction(token) || isTokenOpenParen(token)) depth += 1;
-    else if (isTokenCloseParen(token)) depth -= 1;
-    else if (depth === 0 && isTokenSemicolon(token)) {
+    if (isBlockOpener(token)) {
+      index = matchingCloseParen(tokens, index) + 1;
+      continue;
+    }
+    if (isTokenSemicolon(token)) {
       collectIfBranch(tokens, segmentStart, index, addReference);
       segmentStart = index + 1;
     }
+    index += 1;
   }
   collectIfBranch(tokens, segmentStart, close, addReference);
 }
@@ -427,16 +430,19 @@ function collectIfBranch(
   end: number,
   addReference: (name: string) => void,
 ): void {
-  let depth = 0;
   let colon = -1;
-  for (let index = start; index < end; index += 1) {
+  let index = start;
+  while (index < end) {
     const token = tokens[index];
-    if (isTokenFunction(token) || isTokenOpenParen(token)) depth += 1;
-    else if (isTokenCloseParen(token)) depth -= 1;
-    else if (depth === 0 && isTokenColon(token)) {
+    if (isBlockOpener(token)) {
+      index = matchingCloseParen(tokens, index) + 1;
+      continue;
+    }
+    if (isTokenColon(token)) {
       colon = index;
       break;
     }
+    index += 1;
   }
   if (colon === -1) return;
   const first = nextTokenIndex(tokens, start);
@@ -495,15 +501,16 @@ function collectStyleQueryProperties(
  * - a property test: a single custom property name, optionally followed by
  *   `: <declaration value>` that runs to the end of the range;
  * - a range comparison: operands split at top-level `=`, `<` and `>`;
- * - a boolean list of tests joined by top-level `and` / `or`, each test being
- *   a parenthesised group, a bare property name, or ignored value text.
+ * - a boolean list of tests joined by top-level `and` / `or`.
  *
  * Component value blocks (`(...)`, `[...]`, `{...}`) and function calls hide
- * their interior from the enclosing level, so a colon or comparison inside a
- * block cannot decide the outer range.  Within a comparison, an operand is a
- * property read only when the whole operand is one custom property name;
- * otherwise it is value text whose functions (`var()`, `if()`, …) are
- * evaluated and whose bare names are ignored.
+ * their interior from the enclosing level, so a colon, comparison or boolean
+ * word inside a block cannot decide the outer range.  Within a comparison, an
+ * operand is a property read only when the whole operand is one custom
+ * property name; otherwise it is value text whose functions (`var()`,
+ * `if()`, …) are evaluated and whose bare names are ignored.  A test that
+ * does not parse as a property test, a parenthesised group or a negation of
+ * one is unknown and contributes no references.
  */
 function collectStyleExpression(
   tokens: CSSToken[],
@@ -511,20 +518,112 @@ function collectStyleExpression(
   end: number,
   addReference: (name: string) => void,
 ): void {
-  const colon = findTopLevelColon(tokens, start, end);
+  const content = trimContentRange(tokens, start, end);
+  if (content.start >= content.end) return;
+  const { start: s, end: e } = content;
+
+  const colon = findTopLevelColon(tokens, s, e);
   if (colon !== -1) {
-    const name = singleCustomPropertyName(tokens, start, colon);
+    const name = singleCustomPropertyName(tokens, s, colon);
     if (name !== null) {
       addReference(name);
-      collectValueReferences(tokens, colon + 1, end, addReference);
+      collectValueReferences(tokens, colon + 1, e, addReference);
       return;
     }
   }
-  if (hasTopLevelComparison(tokens, start, end)) {
-    collectComparisonOperands(tokens, start, end, addReference);
+  if (hasTopLevelComparison(tokens, s, e)) {
+    collectComparisonOperands(tokens, s, e, addReference);
     return;
   }
-  collectBooleanList(tokens, start, end, addReference);
+
+  let termStart = s;
+  let index = s;
+  while (index < e) {
+    const token = tokens[index];
+    if (isBlockOpener(token)) {
+      index = matchingCloseParen(tokens, index) + 1;
+      continue;
+    }
+    if (isTokenIdent(token)) {
+      const lower = token[4].value.toLowerCase();
+      if (lower === "and" || lower === "or") {
+        collectBooleanTest(tokens, termStart, index, addReference);
+        termStart = index + 1;
+      }
+    }
+    index += 1;
+  }
+  collectBooleanTest(tokens, termStart, e, addReference);
+}
+
+/** Trim leading and trailing whitespace / comment tokens from a range. */
+function trimContentRange(
+  tokens: CSSToken[],
+  start: number,
+  end: number,
+): { start: number; end: number } {
+  let first = start;
+  let last = end - 1;
+  while (first < end && isTokenWhiteSpaceOrComment(tokens[first])) first += 1;
+  while (last >= first && isTokenWhiteSpaceOrComment(tokens[last])) last -= 1;
+  return { start: first, end: last + 1 };
+}
+
+/**
+ * One boolean test: a bare custom property name, a `: value` property test, a
+ * parenthesised group, or `not` applied to a parenthesised group.  Anything
+ * else is an unknown test and reads nothing.
+ */
+function collectBooleanTest(
+  tokens: CSSToken[],
+  start: number,
+  end: number,
+  addReference: (name: string) => void,
+): void {
+  const content = trimContentRange(tokens, start, end);
+  if (content.start >= content.end) return;
+  const { start: s, end: e } = content;
+
+  let index = s;
+  let negated = false;
+  while (index < e) {
+    const token = tokens[index];
+    if (!isTokenIdent(token) || token[4].value.toLowerCase() !== "not") break;
+    negated = true;
+    index = nextTokenIndex(tokens, index + 1);
+  }
+  if (index >= e) return;
+
+  if (negated) {
+    if (!isTokenOpenParen(tokens[index])) return;
+    const close = matchingCloseParen(tokens, index);
+    if (close >= e || nextTokenIndex(tokens, close + 1) < e) return;
+    collectStyleExpression(tokens, index + 1, close, addReference);
+    return;
+  }
+
+  const colon = findTopLevelColon(tokens, s, e);
+  if (colon !== -1) {
+    const name = singleCustomPropertyName(tokens, s, colon);
+    if (name !== null) {
+      addReference(name);
+      collectValueReferences(tokens, colon + 1, e, addReference);
+    }
+    return;
+  }
+
+  const name = singleCustomPropertyName(tokens, s, e);
+  if (name !== null) {
+    addReference(name);
+    return;
+  }
+
+  if (isTokenOpenParen(tokens[index])) {
+    const close = matchingCloseParen(tokens, index);
+    if (close < e && nextTokenIndex(tokens, close + 1) >= e) {
+      collectStyleExpression(tokens, index + 1, close, addReference);
+    }
+  }
 }
 
 /** First top-level `:` with no block or function in between, or -1. */
@@ -626,104 +725,6 @@ function collectComparisonOperand(
     return;
   }
   collectValueReferences(tokens, start, end, addReference);
-}
-
-/** A boolean list: tests joined by top-level `and` / `or`. */
-function collectBooleanList(
-  tokens: CSSToken[],
-  start: number,
-  end: number,
-  addReference: (name: string) => void,
-): void {
-  let termStart = start;
-  let index = start;
-  while (index < end) {
-    const token = tokens[index];
-    if (isBlockOpener(token)) {
-      index = matchingCloseParen(tokens, index) + 1;
-      continue;
-    }
-    if (isTokenIdent(token)) {
-      const lower = token[4].value.toLowerCase();
-      if (lower === "and" || lower === "or") {
-        collectBooleanTerm(tokens, termStart, index, addReference);
-        termStart = index + 1;
-      }
-    }
-    index += 1;
-  }
-  collectBooleanTerm(tokens, termStart, end, addReference);
-}
-
-/**
- * One boolean test: optional `not`, a parenthesised group, a bare custom
- * property name, or compound tokens whose groups recurse and whose standalone
- * functions are not evaluated.
- */
-function collectBooleanTerm(
-  tokens: CSSToken[],
-  start: number,
-  end: number,
-  addReference: (name: string) => void,
-): void {
-  let index = nextTokenIndex(tokens, start);
-  while (index < end) {
-    const token = tokens[index];
-    if (isTokenIdent(token) && token[4].value.toLowerCase() === "not") {
-      index = nextTokenIndex(tokens, index + 1);
-      continue;
-    }
-    break;
-  }
-  if (index >= end) return;
-
-  let last = end - 1;
-  while (last > index && isTokenWhiteSpaceOrComment(tokens[last])) last -= 1;
-  const termEnd = last + 1;
-  if (index > start || termEnd < end) {
-    collectStyleExpression(tokens, index, termEnd, addReference);
-    return;
-  }
-
-  if (isTokenOpenParen(tokens[index])) {
-    const close = matchingCloseParen(tokens, index);
-    if (nextTokenIndex(tokens, close + 1) >= termEnd) {
-      collectStyleExpression(
-        tokens,
-        index + 1,
-        Math.min(close, termEnd),
-        addReference,
-      );
-      return;
-    }
-  }
-
-  let cursor = index;
-  while (cursor < termEnd) {
-    const token = tokens[cursor];
-    if (isTokenFunction(token)) {
-      cursor = matchingCloseParen(tokens, cursor) + 1;
-      continue;
-    }
-    if (isBlockOpener(token)) {
-      const close = matchingCloseParen(tokens, cursor);
-      collectStyleExpression(
-        tokens,
-        cursor + 1,
-        Math.min(close, termEnd),
-        addReference,
-      );
-      cursor = close + 1;
-      continue;
-    }
-    if (isTokenIdent(token)) {
-      const lower = token[4].value.toLowerCase();
-      if (lower !== "and" && lower !== "or" && lower !== "not") {
-        addReference(token[4].value);
-      }
-    }
-    cursor += 1;
-  }
 }
 
 /** Strip only the ASCII spaces CSS treats as whitespace around a value. */
