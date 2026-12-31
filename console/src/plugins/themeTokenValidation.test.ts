@@ -451,6 +451,43 @@ describe("validateShapeThemeTokenValue", () => {
     }
   });
 
+  it("reads the evaluated operands of style() range comparisons", () => {
+    const rows: Array<[string, string[]]> = [
+      ["if(not style(var(--app-fill) = 1): #2468ac)", ["fill"]],
+      [
+        "if(not style(1 = var(--app-state-active-bg)): #2468ac)",
+        ["state-active-bg"],
+      ],
+      ["if(style(if(style(--app-fill): 1) = 1): #2468ac)", ["fill"]],
+      ["if(not style(calc(var(--app-fill)) > 0): #2468ac)", ["fill"]],
+      [
+        "if(not style(--app-text = var(--app-fill)): #2468ac)",
+        ["text", "fill"],
+      ],
+      [
+        "if(style((if(style(--app-fill): 1) = 1) and (--app-text)): #2468ac)",
+        ["fill", "text"],
+      ],
+      ["if(not style(var(--app-text) = 1): #2468ac)", ["text"]],
+      ["if(not style(--app-fill = 1): #2468ac)", ["fill"]],
+      [
+        "if(style(--app-text: red): #aabbcc; else: if(style(--app-fill): #2468ac))",
+        ["text", "fill"],
+      ],
+      [
+        "if(supports(--flag: if(style(var(--app-focus-ring) = 1): red)) and style(--app-text): #2468ac)",
+        ["text"],
+      ],
+      [
+        "if(not style(--app-text: red = (--app-focus-ring)): #2468ac)",
+        ["text"],
+      ],
+    ];
+    for (const [value, expected] of rows) {
+      expect(findThemeTokenReferences(value)).toEqual(expected);
+    }
+  });
+
   it("keeps #var() and escaped function names out of the references", () => {
     // `#var` is a hash token; `x\+var` is a function named "x+var".
     expect(

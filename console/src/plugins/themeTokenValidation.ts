@@ -288,9 +288,12 @@ function nextTokenIndex(tokens: CSSToken[], index: number): number {
  * with nested boolean groups (`style(((--app-text) and (--app-fill)))`),
  * negation (`style(not (--app-fill: red))`) and any number of parentheses.
  * Comparisons keep their evaluated text: `style(--app-text: var(--app-fill))`
- * still depends on `fill`.  A `style()` in a branch value or inside another
- * `style()`'s comparison text is not a query, and a `supports()` declaration
- * is never evaluated — `supports(--flag: var(--app-fill))` reads nothing.
+ * and range comparisons (`style(var(--app-fill) = 1)`,
+ * `style(calc(var(--app-fill)) > 0)`, `style(if(style(--app-fill): 1) = 1)`)
+ * depend on what their operands evaluate.  A `style()` in a branch value or
+ * inside another `style()`'s comparison text is not a query, and a
+ * `supports()` declaration is never evaluated —
+ * `supports(--flag: var(--app-fill))` reads nothing.
  * Custom-property names are case-sensitive, so `var(--app-Fill)` matches
  * nothing.  Fallbacks and `if()` branches stay in the token stream, so a
  * nested reference still participates in the cycle check.
@@ -474,7 +477,17 @@ function collectStyleExpression(
       continue;
     }
     if (isTokenFunction(token)) {
-      index = matchingCloseParen(tokens, index) + 1;
+      // A range comparison operand is evaluated text: `var(--app-fill) = 1`,
+      // `calc(var(--app-fill)) > 0` and `if(style(--app-fill): 1) = 1` all
+      // read their references even though no `:` introduces them.
+      const close = matchingCloseParen(tokens, index);
+      collectValueReferences(
+        tokens,
+        index,
+        Math.min(close + 1, end),
+        addReference,
+      );
+      index = close + 1;
       continue;
     }
     if (!isTokenIdent(token)) {
