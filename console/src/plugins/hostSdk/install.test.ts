@@ -16,6 +16,10 @@ import {
   clearPluginSdkDeclarations,
   setPluginSdkDeclaration,
 } from "../registry/pluginSdk";
+import {
+  BUILTIN_THEME_TOKEN_REFERENCES,
+  findThemeTokenReferences,
+} from "../themeTokenValidation";
 
 beforeEach(() => {
   // Reset the window.QwenPaw namespace before each test so installHostSdk
@@ -627,6 +631,63 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     },
   );
 
+  it.each(["light", "dark"] as const)(
+    "rejects an internal-alias cycle while a stacked literal still hides it (%s)",
+    (scheme) => {
+      for (const plugin of ["p-a", "p-b", "p-c"]) {
+        setPluginSdkDeclaration(plugin, {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+      }
+      window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+        surface: schemePair(scheme, "var(--app-state-active-bg)", "#ffffff"),
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        surface: { light: "#fefefe", dark: "#010101" },
+      });
+      // B is still on top, so the reference from A is hidden right now — but
+      // disposing B would expose it, so C must be refused already.
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+          fill: schemePair(scheme, "var(--app-surface)", "#000000"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+      const snap = chatExtensions.getThemeTokenSnapshot();
+      expect(snap.surface?.pluginId).toBe("p-b");
+      expect(snap.fill).toBeUndefined();
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "rejects an internal-alias cycle after disposeAll() removes the stacked override (%s)",
+    (scheme) => {
+      for (const plugin of ["p-a", "p-b", "p-c"]) {
+        setPluginSdkDeclaration(plugin, {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+      }
+      window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+        surface: schemePair(scheme, "var(--app-state-active-bg)", "#ffffff"),
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        surface: { light: "#fefefe", dark: "#010101" },
+      });
+      window.QwenPaw.chat!.disposeAll("p-b");
+      const snap = chatExtensions.getThemeTokenSnapshot();
+      expect(snap.surface?.pluginId).toBe("p-a");
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+          fill: schemePair(scheme, "var(--app-surface)", "#000000"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+      const after = chatExtensions.getThemeTokenSnapshot();
+      expect(after.surface?.pluginId).toBe("p-a");
+      expect(after.fill).toBeUndefined();
+    },
+  );
+
   it("rejects a cycle hidden behind a CSS comment in a legacy var() reference", () => {
     setPluginSdkDeclaration("p-a", {
       version: "1.2.0",
@@ -730,15 +791,16 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     snapshot: ReturnType<typeof chatExtensions.getThemeTokenSnapshot>,
     scheme: "light" | "dark",
   ): boolean {
-    const pattern = /var\(\s*--app-([a-z0-9-]+)\s*\)/g;
     const edges = new Map<string, string[]>();
+    for (const [token, targets] of Object.entries(
+      BUILTIN_THEME_TOKEN_REFERENCES,
+    )) {
+      edges.set(token, [...targets]);
+    }
     for (const [token, entry] of Object.entries(snapshot)) {
       const value = entry?.value?.[scheme];
       if (typeof value !== "string") continue;
-      edges.set(
-        token,
-        [...value.matchAll(pattern)].map((match) => match[1]),
-      );
+      edges.set(token, findThemeTokenReferences(value));
     }
     const visiting = new Set<string>();
     const visited = new Set<string>();

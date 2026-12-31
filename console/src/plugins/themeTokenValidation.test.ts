@@ -250,6 +250,43 @@ describe("validateShapeThemeTokenValue", () => {
     expect(findThemeTokenReferences("#fff /* var(--app-fill) */")).toEqual([]);
   });
 
+  it("decodes CSS identifier escapes in custom-property names", () => {
+    // CSS: \66 (optionally space-terminated) and \000066 are both "f".
+    expect(findThemeTokenReferences("var(--app-\\66 ill)")).toEqual(["fill"]);
+    expect(findThemeTokenReferences("var(--app-\\000066ill)")).toEqual([
+      "fill",
+    ]);
+    expect(findThemeTokenReferences("var(--\\61 pp-fill)")).toEqual(["fill"]);
+    // A backslash before a non-hex character quotes it.
+    expect(findThemeTokenReferences("var(--app-\\66\\69 ll)")).toEqual([
+      "fill",
+    ]);
+  });
+
+  it("ignores var() text inside CSS strings", () => {
+    expect(
+      findThemeTokenReferences('var(--app-text, "var(--app-focus-ring)")'),
+    ).toEqual(["text"]);
+    expect(findThemeTokenReferences("'var(--app-fill)'")).toEqual([]);
+    // A comment marker inside a string is content, not a comment.
+    expect(findThemeTokenReferences('"/*" var(--app-fill)')).toEqual(["fill"]);
+    expect(findThemeTokenReferences('"a\\"b" var(--app-fill)')).toEqual([
+      "fill",
+    ]);
+    // The string is not entered, so a quote inside a comment is harmless.
+    expect(findThemeTokenReferences('/* " */ var(--app-fill)')).toEqual([
+      "fill",
+    ]);
+  });
+
+  it("does not split a var() function out of a longer identifier", () => {
+    expect(findThemeTokenReferences("xvar(--app-fill)")).toEqual([]);
+    expect(findThemeTokenReferences("my-var(--app-fill)")).toEqual([]);
+    expect(findThemeTokenReferences("calc(1px + var(--app-fill))")).toEqual([
+      "fill",
+    ]);
+  });
+
   it("keeps the built-in reference table in sync with tokens.css", () => {
     const css = readFileSync(
       join(process.cwd(), "src", "styles", "tokens.css"),
