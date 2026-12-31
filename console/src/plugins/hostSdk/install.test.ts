@@ -571,6 +571,193 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     expect(chatExtensions.getThemeTokenSnapshot().accent).toBeUndefined();
   });
 
+  it.each(["light", "dark"] as const)(
+    "rejects a cycle formed through an if(style()) query (%s)",
+    (scheme) => {
+      // A legacy role can read --app-fill through a style() query without any
+      // var(), so C's fill -> surface closes the cycle.
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-upper", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(style(--app-fill): #2468ac)",
+          "#345678",
+        ),
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-upper", {
+        surface: { light: "#abcdef", dark: "#fedcba" },
+      });
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+          fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "rejects an if(style()) cycle through an internal alias (%s)",
+    (scheme) => {
+      // tokens.css: --app-state-active-bg: var(--app-fill).
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(style(--app-state-active-bg): #2468ac)",
+          "#345678",
+        ),
+      });
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+          fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "rejects an if(style()) cycle exposed after a stacked override is disposed (%s)",
+    (scheme) => {
+      // A: surface reads fill via style(), B: surface literal, C: fill ->
+      // surface.  B hides A right now, but disposing B would close the cycle.
+      for (const plugin of ["p-a", "p-b", "p-c"]) {
+        setPluginSdkDeclaration(plugin, {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+      }
+      window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+        surface: schemePair(
+          scheme,
+          "if(style(--app-fill): #2468ac)",
+          "#ffffff",
+        ),
+      });
+      const top = window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        surface: { light: "#fefefe", dark: "#010101" },
+      });
+      top.dispose();
+      const snap = chatExtensions.getThemeTokenSnapshot();
+      expect(snap.surface?.pluginId).toBe("p-a");
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+          fill: schemePair(scheme, "var(--app-surface)", "#000000"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "rejects an if(style()) cycle after disposeAll() removes the stacked override (%s)",
+    (scheme) => {
+      for (const plugin of ["p-a", "p-b", "p-c"]) {
+        setPluginSdkDeclaration(plugin, {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+      }
+      window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+        surface: schemePair(
+          scheme,
+          "if(style(--app-fill): #2468ac)",
+          "#ffffff",
+        ),
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        surface: { light: "#fefefe", dark: "#010101" },
+      });
+      window.QwenPaw.chat!.disposeAll("p-b");
+      const snap = chatExtensions.getThemeTokenSnapshot();
+      expect(snap.surface?.pluginId).toBe("p-a");
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+          fill: schemePair(scheme, "var(--app-surface)", "#000000"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "rejects an if(style()) alias cycle exposed after a stacked override is disposed (%s)",
+    (scheme) => {
+      for (const plugin of ["p-a", "p-b", "p-c"]) {
+        setPluginSdkDeclaration(plugin, {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+      }
+      window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+        surface: schemePair(
+          scheme,
+          "if(style(--app-state-active-bg): #2468ac)",
+          "#ffffff",
+        ),
+      });
+      const top = window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        surface: { light: "#fefefe", dark: "#010101" },
+      });
+      top.dispose();
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+          fill: schemePair(scheme, "var(--app-surface)", "#000000"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it("accepts acyclic if(style()) values on legacy roles", () => {
+    setPluginSdkDeclaration("p-legacy", {
+      version: "1.2.0",
+      capabilities: ["themeTokens"],
+    });
+    setPluginSdkDeclaration("p-shape", {
+      version: "1.3.0",
+      capabilities: ["themeTokens", "themeShapeTokens"],
+    });
+    // Reading an old role nothing points back from stays accepted.
+    const first = window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+      surface: {
+        light: "if(style(--app-accent): #2468ac)",
+        dark: "if(style(--app-accent): #2468ac)",
+      },
+    });
+    expect(chatExtensions.getThemeTokenSnapshot().surface?.value.light).toBe(
+      "if(style(--app-accent): #2468ac)",
+    );
+    first.dispose();
+    // Reading fill while fill stays a plain colour is still acyclic.
+    window.QwenPaw.chat!.theme.overrideTokens("p-shape", {
+      fill: { light: "#abcdef", dark: "#abcdef" },
+    });
+    window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+      surface: {
+        light: "if(style(--app-fill): #2468ac)",
+        dark: "if(style(--app-fill): #2468ac)",
+      },
+    });
+    expect(chatExtensions.getThemeTokenSnapshot().surface?.value.light).toBe(
+      "if(style(--app-fill): #2468ac)",
+    );
+  });
+
   it("allows a legacy plugin that overrides a built-in chain together", () => {
     // SDK 1.2.0 plugin, themeTokens only: accent -> accent-text plus a
     // literal accent-text in the same registration.  The literal covers the

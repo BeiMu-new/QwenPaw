@@ -304,6 +304,29 @@ describe("validateShapeThemeTokenValue", () => {
     expect(findThemeTokenReferences("var(--app-\\66\rill)")).toEqual(["fill"]);
   });
 
+  it("reads style() queries inside an if() value as references", () => {
+    expect(findThemeTokenReferences("if(style(--app-fill): #2468ac)")).toEqual([
+      "fill",
+    ]);
+    expect(
+      findThemeTokenReferences("if(style(--app-state-active-bg): #2468ac)"),
+    ).toEqual(["state-active-bg"]);
+    // `not` and nested branches still read the property.
+    expect(
+      findThemeTokenReferences("if(not style(--app-focus-ring): #fff)"),
+    ).toEqual(["focus-ring"]);
+    expect(
+      findThemeTokenReferences(
+        "if(style(--app-text): red; else: var(--app-fill))",
+      ),
+    ).toEqual(["text", "fill"]);
+    // style() outside if() is not a query, and names stay case-sensitive.
+    expect(findThemeTokenReferences("calc(style(--app-fill))")).toEqual([]);
+    expect(findThemeTokenReferences("if(style(--app-Fill): #2468ac)")).toEqual(
+      [],
+    );
+  });
+
   it("keeps #var() and escaped function names out of the references", () => {
     // `#var` is a hash token; `x\+var` is a function named "x+var".
     expect(

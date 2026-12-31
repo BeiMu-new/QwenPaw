@@ -12,6 +12,7 @@ import {
   isTokenComma,
   isTokenFunction,
   isTokenIdent,
+  isTokenOpenParen,
   isTokenWhiteSpaceOrComment,
   tokenize,
   type CSSToken,
@@ -279,31 +280,48 @@ function nextTokenIndex(tokens: CSSToken[], index: number): number {
  * (`VAR(`, `v\61 r(`), identifier escapes decode inside custom-property
  * names (`var(\2d -app-fill)` and a hex escape closed by a newline both reach
  * `--app-fill`), and `#var(` / `x\+var(` are a hash token and another
- * function name rather than `var()`.  Custom-property names are
- * case-sensitive, so `var(--app-Fill)` matches nothing.  Fallbacks are part
- * of the token stream, so a nested reference still participates in the cycle
- * check.
+ * function name rather than `var()`.  A conditional value also depends on the
+ * properties its `if()` reads through `style()` queries
+ * (`if(style(--app-fill): #2468ac)`) — those resolve without any `var()`.
+ * Custom-property names are case-sensitive, so `var(--app-Fill)` matches
+ * nothing.  Fallbacks and `if()` branches stay in the token stream, so a
+ * nested reference still participates in the cycle check.
  */
 export function findThemeTokenReferences(value: string): string[] {
   const tokens = tokenize({ css: value });
   const references: string[] = [];
+  const openFunctions: string[] = [];
+  const addReference = (name: string): void => {
+    if (name.startsWith("--app-") && /^[a-z0-9-]+$/.test(name.slice(6))) {
+      references.push(name.slice(6));
+    }
+  };
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
-    if (!isTokenFunction(token) || token[4].value.toLowerCase() !== "var") {
+    if (isTokenOpenParen(token)) {
+      openFunctions.push("");
       continue;
     }
-    const nameIndex = nextTokenIndex(tokens, index + 1);
-    const name = tokens[nameIndex];
-    if (!isTokenIdent(name)) continue;
-    const terminator = tokens[nextTokenIndex(tokens, nameIndex + 1)];
-    if (!isTokenComma(terminator) && !isTokenCloseParen(terminator)) continue;
-    const property = name[4].value;
-    if (
-      property.startsWith("--app-") &&
-      /^[a-z0-9-]+$/.test(property.slice(6))
-    ) {
-      references.push(property.slice(6));
+    if (isTokenCloseParen(token)) {
+      openFunctions.pop();
+      continue;
     }
+    if (!isTokenFunction(token)) continue;
+    const functionName = token[4].value.toLowerCase();
+    if (functionName === "var") {
+      const nameIndex = nextTokenIndex(tokens, index + 1);
+      const property = tokens[nameIndex];
+      if (isTokenIdent(property)) {
+        const terminator = tokens[nextTokenIndex(tokens, nameIndex + 1)];
+        if (isTokenComma(terminator) || isTokenCloseParen(terminator)) {
+          addReference(property[4].value);
+        }
+      }
+    } else if (functionName === "style" && openFunctions.includes("if")) {
+      const property = tokens[nextTokenIndex(tokens, index + 1)];
+      if (isTokenIdent(property)) addReference(property[4].value);
+    }
+    openFunctions.push(functionName);
   }
   return references;
 }
