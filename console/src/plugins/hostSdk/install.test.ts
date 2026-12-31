@@ -1425,6 +1425,150 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     },
   );
 
+  it.each([
+    "if(not style(var(--app-fill): red = 1): #2468ac)",
+    "if(not style(if(style(--app-state-active-bg): 1): red = 1): #2468ac)",
+    "if(not style(red: blue = --app-fill): #2468ac)",
+    "if(not style((var(--app-fill)): red < 1): #2468ac)",
+    "if(not style([x:y] = --app-fill): #2468ac)",
+    "if(not style(var(--app-state-active-bg) [x:y] = 1): #2468ac)",
+    "if(not style(1 = --app-fill/**/): #2468ac)",
+    "if(not style(0 < --app-fill < 2): #2468ac)",
+    "if(not style(1 = red: var(--app-fill)): #2468ac)",
+    "if(not style(1 = [var(--app-fill)]): #2468ac)",
+    "if(not style(1 = red var(--app-fill)): #2468ac)",
+    "if(not style(--app-text: var(--app-fill) = 1): #2468ac)",
+    "if(not style([x:y] = var(--app-fill)): #2468ac)",
+  ])(
+    "rejects a prefixed or bracketed comparison cycle on every path (%s)",
+    (value) => {
+      for (const scheme of ["light", "dark"] as const) {
+        for (const path of ["direct", "dispose", "disposeAll"] as const) {
+          setPluginSdkDeclaration("p-legacy", {
+            version: "1.2.0",
+            capabilities: ["themeTokens"],
+          });
+          setPluginSdkDeclaration("p-upper", {
+            version: "1.3.0",
+            capabilities: ["themeTokens", "themeShapeTokens"],
+          });
+          setPluginSdkDeclaration("p-new", {
+            version: "1.3.0",
+            capabilities: ["themeTokens", "themeShapeTokens"],
+          });
+          window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+            surface: schemePair(scheme, value, "#123456"),
+          });
+          const upper =
+            path === "direct"
+              ? null
+              : window.QwenPaw.chat!.theme.overrideTokens("p-upper", {
+                  surface: { light: "#abcdef", dark: "#fedcba" },
+                });
+          expect(() =>
+            window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+              fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+            }),
+          ).toThrow(/circular var\(\) reference/);
+          expect(chatExtensions.getThemeTokenSnapshot().fill).toBeUndefined();
+          if (path === "dispose") upper?.dispose();
+          if (path === "disposeAll") {
+            window.QwenPaw.chat!.disposeAll("p-upper");
+          }
+          window.QwenPaw.chat!.disposeAll("p-legacy");
+          window.QwenPaw.chat!.disposeAll("p-new");
+        }
+      }
+    },
+  );
+
+  it.each([
+    "if(not style(1 = red: --app-fill): #2468ac)",
+    "if(not style(1 = red: --app-state-active-bg): #2468ac)",
+    "if(not style(1 = red --app-fill): #2468ac)",
+    "if(not style(0 < red --app-fill < 2): #2468ac)",
+    "if(not style(1 = [--app-fill]): #2468ac)",
+    "if(not style(1 = red and --app-fill): #2468ac)",
+    "if(not style(--app-text: 1 = --app-fill): #2468ac)",
+  ])(
+    "accepts compound comparison text without bare-name reads (%s)",
+    (value) => {
+      for (const scheme of ["light", "dark"] as const) {
+        setPluginSdkDeclaration("p-legacy", {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+        setPluginSdkDeclaration("p-new", {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+        window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+          surface: schemePair(scheme, value, "#123456"),
+        });
+        const fill = window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+          fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+        });
+        expect(chatExtensions.getThemeTokenSnapshot().fill?.value[scheme]).toBe(
+          "var(--app-surface)",
+        );
+        fill.dispose();
+        window.QwenPaw.chat!.disposeAll("p-legacy");
+      }
+    },
+  );
+
+  it.each([
+    ["if(not style(var(--app-fill): red = 1): #2468ac)", "#aabbcc"],
+    ["if(not style(var(--app-text): red = 1): #2468ac)", "var(--app-surface)"],
+  ])(
+    "accepts a property-prefixed comparison value (%s)",
+    (value, fillValue) => {
+      for (const scheme of ["light", "dark"] as const) {
+        setPluginSdkDeclaration("p-legacy", {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+        setPluginSdkDeclaration("p-new", {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+        window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+          surface: schemePair(scheme, value, "#123456"),
+        });
+        window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+          fill: schemePair(scheme, fillValue, "#345678"),
+        });
+        expect(chatExtensions.getThemeTokenSnapshot().fill?.value[scheme]).toBe(
+          fillValue,
+        );
+        window.QwenPaw.chat!.disposeAll("p-legacy");
+        window.QwenPaw.chat!.disposeAll("p-new");
+      }
+    },
+  );
+
+  it.each([
+    "if(not style(1 = red: --app-focus-ring): #2468ac)",
+    "if(not style(1 = red --app-focus-ring): #2468ac)",
+  ])(
+    "accepts a legacy accent whose comparison text names focus-ring (%s)",
+    (value) => {
+      for (const scheme of ["light", "dark"] as const) {
+        setPluginSdkDeclaration("p-legacy", {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+        window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+          accent: schemePair(scheme, value, "#123456"),
+        });
+        expect(
+          chatExtensions.getThemeTokenSnapshot().accent?.value[scheme],
+        ).toBe(value);
+        window.QwenPaw.chat!.disposeAll("p-legacy");
+      }
+    },
+  );
+
   it("accepts acyclic if(style()) values on legacy roles", () => {
     setPluginSdkDeclaration("p-legacy", {
       version: "1.2.0",
