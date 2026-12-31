@@ -714,6 +714,27 @@ describe("validateShapeThemeTokenValue", () => {
     }
   });
 
+  it("does not split boolean words inside an unknown colon test", () => {
+    const rows: Array<[string, string[]]> = [
+      [
+        "if(style((foo: red or (--app-focus-ring)) or (--app-text)): #2468ac)",
+        ["text"],
+      ],
+      [
+        "if(style((foo: red or (--app-fill)) or (--app-text)): #2468ac)",
+        ["text"],
+      ],
+      [
+        "if(style((foo: red) or (--app-fill) or (--app-text)): #2468ac)",
+        ["fill", "text"],
+      ],
+      ["if(style(foo: red or (--app-fill)): #2468ac)", []],
+    ];
+    for (const [value, expected] of rows) {
+      expect(findThemeTokenReferences(value)).toEqual(expected);
+    }
+  });
+
   it("keeps #var() and escaped function names out of the references", () => {
     // `#var` is a hash token; `x\+var` is a function named "x+var".
     expect(

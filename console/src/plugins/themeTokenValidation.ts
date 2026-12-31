@@ -535,6 +535,9 @@ function collectStyleExpression(
     collectComparisonOperands(tokens, s, e, addReference);
     return;
   }
+  // A colon that does not start a property test makes the whole range an
+  // unknown test: a boolean word inside it is text, not a test separator.
+  if (colon !== -1) return;
 
   let termStart = s;
   let index = s;

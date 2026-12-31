@@ -1748,6 +1748,119 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     }
   });
 
+  it("accepts a legacy accent whose unknown colon test holds an or", () => {
+    const value =
+      "if(style((foo: red or (--app-focus-ring)) or (--app-text)): #2468ac)";
+    for (const scheme of ["light", "dark"] as const) {
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        accent: schemePair(scheme, value, "#123456"),
+      });
+      expect(chatExtensions.getThemeTokenSnapshot().accent?.value[scheme]).toBe(
+        value,
+      );
+      window.QwenPaw.chat!.disposeAll("p-legacy");
+    }
+  });
+
+  it.each([
+    [
+      "if(style((foo: red or (--app-fill)) or (--app-text)): #2468ac)",
+      "var(--app-surface)",
+    ],
+    [
+      "if(style((foo: red or (--app-fill)) or (--app-text)): #2468ac)",
+      "#aabbcc",
+    ],
+  ])(
+    "accepts an unknown colon test with a sibling or on every path (%s)",
+    (value, fillValue) => {
+      for (const scheme of ["light", "dark"] as const) {
+        for (const path of ["direct", "dispose", "disposeAll"] as const) {
+          setPluginSdkDeclaration("p-legacy", {
+            version: "1.2.0",
+            capabilities: ["themeTokens"],
+          });
+          setPluginSdkDeclaration("p-upper", {
+            version: "1.3.0",
+            capabilities: ["themeTokens", "themeShapeTokens"],
+          });
+          setPluginSdkDeclaration("p-new", {
+            version: "1.3.0",
+            capabilities: ["themeTokens", "themeShapeTokens"],
+          });
+          window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+            surface: schemePair(scheme, value, "#123456"),
+          });
+          const upper =
+            path === "direct"
+              ? null
+              : window.QwenPaw.chat!.theme.overrideTokens("p-upper", {
+                  surface: { light: "#abcdef", dark: "#fedcba" },
+                });
+          const fill = window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+            fill: schemePair(scheme, fillValue, "#345678"),
+          });
+          expect(
+            chatExtensions.getThemeTokenSnapshot().fill?.value[scheme],
+          ).toBe(fillValue);
+          fill.dispose();
+          if (path === "dispose") upper?.dispose();
+          if (path === "disposeAll") {
+            window.QwenPaw.chat!.disposeAll("p-upper");
+          }
+          window.QwenPaw.chat!.disposeAll("p-legacy");
+          window.QwenPaw.chat!.disposeAll("p-new");
+        }
+      }
+    },
+  );
+
+  it("rejects a real sibling boolean test beside an unknown colon test", () => {
+    const value =
+      "if(style((foo: red) or (--app-fill) or (--app-text)): #2468ac)";
+    for (const scheme of ["light", "dark"] as const) {
+      for (const path of ["direct", "dispose", "disposeAll"] as const) {
+        setPluginSdkDeclaration("p-legacy", {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+        setPluginSdkDeclaration("p-upper", {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+        setPluginSdkDeclaration("p-new", {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+        window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+          surface: schemePair(scheme, value, "#123456"),
+        });
+        const upper =
+          path === "direct"
+            ? null
+            : window.QwenPaw.chat!.theme.overrideTokens("p-upper", {
+                surface: { light: "#abcdef", dark: "#fedcba" },
+              });
+        expect(() =>
+          window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+            fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+          }),
+        ).toThrow(/circular var\(\) reference/);
+        expect(chatExtensions.getThemeTokenSnapshot().fill).toBeUndefined();
+        if (path === "dispose") upper?.dispose();
+        if (path === "disposeAll") {
+          window.QwenPaw.chat!.disposeAll("p-upper");
+        }
+        window.QwenPaw.chat!.disposeAll("p-legacy");
+        window.QwenPaw.chat!.disposeAll("p-new");
+      }
+    }
+  });
+
   it("accepts acyclic if(style()) values on legacy roles", () => {
     setPluginSdkDeclaration("p-legacy", {
       version: "1.2.0",
