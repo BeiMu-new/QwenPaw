@@ -327,6 +327,38 @@ describe("validateShapeThemeTokenValue", () => {
     );
   });
 
+  it("reads parenthesised style() queries in an if() condition", () => {
+    expect(
+      findThemeTokenReferences("if(style((--app-fill)): #2468ac)"),
+    ).toEqual(["fill"]);
+    expect(
+      findThemeTokenReferences("if(style(((--app-fill))): #2468ac)"),
+    ).toEqual(["fill"]);
+    expect(
+      findThemeTokenReferences("if((style(--app-fill)): #2468ac)"),
+    ).toEqual(["fill"]);
+    expect(
+      findThemeTokenReferences(
+        "if(style(--app-text): red; style(--app-fill): blue; else: green)",
+      ),
+    ).toEqual(["text", "fill"]);
+  });
+
+  it("ignores style() tokens that are not if() condition queries", () => {
+    // A branch value is plain tokens, even when it spells style(...).
+    expect(
+      findThemeTokenReferences(
+        "if(style(--app-accent): #2468ac; else: style(--app-fill))",
+      ),
+    ).toEqual(["accent"]);
+    // A nested style() is comparison text of the outer query.
+    expect(
+      findThemeTokenReferences(
+        "if(style(--app-accent: style(--app-fill)): #2468ac)",
+      ),
+    ).toEqual(["accent"]);
+  });
+
   it("keeps #var() and escaped function names out of the references", () => {
     // `#var` is a hash token; `x\+var` is a function named "x+var".
     expect(

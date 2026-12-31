@@ -9,10 +9,12 @@
  */
 import {
   isTokenCloseParen,
+  isTokenColon,
   isTokenComma,
   isTokenFunction,
   isTokenIdent,
   isTokenOpenParen,
+  isTokenSemicolon,
   isTokenWhiteSpaceOrComment,
   tokenize,
   type CSSToken,
@@ -281,16 +283,17 @@ function nextTokenIndex(tokens: CSSToken[], index: number): number {
  * names (`var(\2d -app-fill)` and a hex escape closed by a newline both reach
  * `--app-fill`), and `#var(` / `x\+var(` are a hash token and another
  * function name rather than `var()`.  A conditional value also depends on the
- * properties its `if()` reads through `style()` queries
- * (`if(style(--app-fill): #2468ac)`) — those resolve without any `var()`.
- * Custom-property names are case-sensitive, so `var(--app-Fill)` matches
- * nothing.  Fallbacks and `if()` branches stay in the token stream, so a
- * nested reference still participates in the cycle check.
+ * properties its `if()` condition reads through `style()` queries
+ * (`if(style(--app-fill): #2468ac)` and the parenthesised
+ * `if(style((--app-fill)): #2468ac)`); a `style()` in a branch value or
+ * inside another `style()`'s comparison text is not a query.  Custom-property
+ * names are case-sensitive, so `var(--app-Fill)` matches nothing.  Fallbacks
+ * and `if()` branches stay in the token stream, so a nested reference still
+ * participates in the cycle check.
  */
 export function findThemeTokenReferences(value: string): string[] {
   const tokens = tokenize({ css: value });
   const references: string[] = [];
-  const openFunctions: string[] = [];
   const addReference = (name: string): void => {
     if (name.startsWith("--app-") && /^[a-z0-9-]+$/.test(name.slice(6))) {
       references.push(name.slice(6));
@@ -298,14 +301,6 @@ export function findThemeTokenReferences(value: string): string[] {
   };
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
-    if (isTokenOpenParen(token)) {
-      openFunctions.push("");
-      continue;
-    }
-    if (isTokenCloseParen(token)) {
-      openFunctions.pop();
-      continue;
-    }
     if (!isTokenFunction(token)) continue;
     const functionName = token[4].value.toLowerCase();
     if (functionName === "var") {
@@ -317,13 +312,75 @@ export function findThemeTokenReferences(value: string): string[] {
           addReference(property[4].value);
         }
       }
-    } else if (functionName === "style" && openFunctions.includes("if")) {
-      const property = tokens[nextTokenIndex(tokens, index + 1)];
-      if (isTokenIdent(property)) addReference(property[4].value);
+    } else if (functionName === "if") {
+      collectIfStyleQueryReferences(tokens, index, addReference);
     }
-    openFunctions.push(functionName);
   }
   return references;
+}
+
+/**
+ * The custom property a `style()` query names, skipping the parentheses CSS
+ * allows around it (`style((--app-fill))`).
+ */
+function styleQueryProperty(tokens: CSSToken[], index: number): string | null {
+  let cursor = index;
+  while (cursor < tokens.length) {
+    const token = tokens[cursor];
+    if (isTokenWhiteSpaceOrComment(token) || isTokenOpenParen(token)) {
+      cursor += 1;
+      continue;
+    }
+    return isTokenIdent(token) ? token[4].value : null;
+  }
+  return null;
+}
+
+/**
+ * `style()` only queries a custom property in the condition part of an
+ * `if()`: a `style()` in a branch value (`if(style(--a): red; else:
+ * style(--b))`) and one nested inside another `style()`'s comparison text
+ * (`style(--a: style(--b))`) are plain tokens, not dependencies.
+ */
+function collectIfStyleQueryReferences(
+  tokens: CSSToken[],
+  ifIndex: number,
+  addReference: (name: string) => void,
+): void {
+  let depth = 1;
+  let inCondition = true;
+  const openFunctions: string[] = [];
+  for (
+    let index = ifIndex + 1;
+    index < tokens.length && depth > 0;
+    index += 1
+  ) {
+    const token = tokens[index];
+    if (isTokenFunction(token)) {
+      const name = token[4].value.toLowerCase();
+      if (name === "style" && inCondition && !openFunctions.includes("style")) {
+        const property = styleQueryProperty(tokens, index + 1);
+        if (property !== null) addReference(property);
+      }
+      openFunctions.push(name);
+      depth += 1;
+      continue;
+    }
+    if (isTokenOpenParen(token)) {
+      openFunctions.push("");
+      depth += 1;
+      continue;
+    }
+    if (isTokenCloseParen(token)) {
+      depth -= 1;
+      if (depth > 0) openFunctions.pop();
+      continue;
+    }
+    if (depth === 1) {
+      if (isTokenColon(token)) inCondition = false;
+      else if (isTokenSemicolon(token)) inCondition = true;
+    }
+  }
 }
 
 /** Strip only the ASCII spaces CSS treats as whitespace around a value. */

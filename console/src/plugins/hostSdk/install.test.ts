@@ -607,6 +607,90 @@ describe("window.QwenPaw.chat.theme / sender", () => {
   );
 
   it.each(["light", "dark"] as const)(
+    "rejects a cycle through a parenthesised style() query (%s)",
+    (scheme) => {
+      // `style((--app-fill))` is the same query as the bare form.
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(style((--app-fill)): #2468ac)",
+          "#345678",
+        ),
+      });
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+          fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "accepts style() tokens outside the if() condition (%s)",
+    (scheme) => {
+      // The else branch spells style() as a value and the comparison text
+      // holds another style(); neither queries a custom property, so
+      // fill -> surface stays acyclic.
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(style(--app-accent): #2468ac; else: style(--app-fill))",
+          "#345678",
+        ),
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+        fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+      });
+      expect(chatExtensions.getThemeTokenSnapshot().fill?.value[scheme]).toBe(
+        "var(--app-surface)",
+      );
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
+    "accepts a style() nested in another style() query (%s)",
+    (scheme) => {
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(
+          scheme,
+          "if(style(--app-accent: style(--app-fill)): #2468ac)",
+          "#345678",
+        ),
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+        fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+      });
+      expect(chatExtensions.getThemeTokenSnapshot().fill?.value[scheme]).toBe(
+        "var(--app-surface)",
+      );
+    },
+  );
+
+  it.each(["light", "dark"] as const)(
     "rejects an if(style()) cycle through an internal alias (%s)",
     (scheme) => {
       // tokens.css: --app-state-active-bg: var(--app-fill).
