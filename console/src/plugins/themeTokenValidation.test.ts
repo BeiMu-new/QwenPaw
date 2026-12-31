@@ -393,6 +393,64 @@ describe("validateShapeThemeTokenValue", () => {
     ).toEqual(["accent"]);
   });
 
+  it("walks nested boolean groups and comparison values to full depth", () => {
+    const rows: Array<[string, string[]]> = [
+      ["if(style(((--app-text) and (--app-fill))): #2468ac)", ["text", "fill"]],
+      [
+        "if(style(((--app-text: red) or (--app-fill))): #2468ac)",
+        ["text", "fill"],
+      ],
+      [
+        "if(style(not ((--app-text: red) or (--app-fill: red))): #2468ac)",
+        ["text", "fill"],
+      ],
+      [
+        "if(style((--app-text) and ((--app-text-secondary) and (--app-state-active-bg))): #2468ac)",
+        ["text", "text-secondary", "state-active-bg"],
+      ],
+      ["if(style(((--app-fill) and (--app-text))): #2468ac)", ["fill", "text"]],
+      [
+        "if(style(((--app-text) and (--app-text-secondary))): #2468ac)",
+        ["text", "text-secondary"],
+      ],
+    ];
+    for (const [value, expected] of rows) {
+      expect(findThemeTokenReferences(value)).toEqual(expected);
+    }
+  });
+
+  it("keeps comparison text and supports() declarations out of the queries", () => {
+    const rows: Array<[string, string[]]> = [
+      [
+        "if(not style(--app-text: red and (--app-focus-ring)): #2468ac)",
+        ["text"],
+      ],
+      ["if(not style(--app-text: red or --app-focus-ring): #2468ac)", ["text"]],
+      [
+        "if(not style((--app-text: red and (--app-focus-ring))): #2468ac)",
+        ["text"],
+      ],
+      ["if(not style(--app-text: red --app-focus-ring): #2468ac)", ["text"]],
+      ["if(supports(--flag: var(--app-focus-ring)): #2468ac)", []],
+      [
+        "if(supports(--flag: if(style(--app-focus-ring): red)) and style(--app-text): #2468ac)",
+        ["text"],
+      ],
+      [
+        "if(supports(--flag: style(--app-focus-ring)) and style(--app-fill): #2468ac)",
+        ["fill"],
+      ],
+      ["if(not style(--app-text: var(--app-fill)): #2468ac)", ["text", "fill"]],
+      [
+        "if(not style(--app-text: if(style(--app-fill): red)): #2468ac)",
+        ["text", "fill"],
+      ],
+    ];
+    for (const [value, expected] of rows) {
+      expect(findThemeTokenReferences(value)).toEqual(expected);
+    }
+  });
+
   it("keeps #var() and escaped function names out of the references", () => {
     // `#var` is a hash token; `x\+var` is a function named "x+var".
     expect(

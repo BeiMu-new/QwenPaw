@@ -906,6 +906,108 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     },
   );
 
+  it.each([
+    "if(style(((--app-text) and (--app-fill))): #2468ac)",
+    "if(style(((--app-text: red) or (--app-fill))): #2468ac)",
+    "if(style(not ((--app-text: red) or (--app-fill: red))): #2468ac)",
+    "if(style((--app-text) and ((--app-text-secondary) and (--app-state-active-bg))): #2468ac)",
+  ])("rejects a nested boolean style() cycle on every path (%s)", (value) => {
+    for (const scheme of ["light", "dark"] as const) {
+      for (const path of ["direct", "dispose", "disposeAll"] as const) {
+        for (const plugin of ["p-legacy", "p-upper", "p-new"]) {
+          setPluginSdkDeclaration(plugin, {
+            version: "1.2.0",
+            capabilities: ["themeTokens"],
+          });
+        }
+        setPluginSdkDeclaration("p-upper", {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+        setPluginSdkDeclaration("p-new", {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+        window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+          surface: schemePair(scheme, value, "#123456"),
+        });
+        const upper =
+          path === "direct"
+            ? null
+            : window.QwenPaw.chat!.theme.overrideTokens("p-upper", {
+                surface: { light: "#abcdef", dark: "#fedcba" },
+              });
+        expect(() =>
+          window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+            fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+          }),
+        ).toThrow(/circular var\(\) reference/);
+        expect(chatExtensions.getThemeTokenSnapshot().fill).toBeUndefined();
+        if (path === "dispose") upper?.dispose();
+        if (path === "disposeAll") {
+          window.QwenPaw.chat!.disposeAll("p-upper");
+        }
+        const snap = chatExtensions.getThemeTokenSnapshot();
+        expect(snap.surface?.pluginId).toBe("p-legacy");
+        expect(snap.surface?.value[scheme]).toBe(value);
+        window.QwenPaw.chat!.disposeAll("p-legacy");
+        window.QwenPaw.chat!.disposeAll("p-new");
+      }
+    }
+  });
+
+  it.each([
+    "if(not style(--app-text: var(--app-fill)): #2468ac)",
+    "if(not style(--app-text: if(style(--app-fill): red)): #2468ac)",
+    "if(supports(--flag: style(--app-focus-ring)) and style(--app-fill): #2468ac)",
+  ])("rejects a cycle through evaluated comparison text (%s)", (value) => {
+    for (const scheme of ["light", "dark"] as const) {
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(scheme, value, "#123456"),
+      });
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+          fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+      expect(chatExtensions.getThemeTokenSnapshot().fill).toBeUndefined();
+      window.QwenPaw.chat!.disposeAll("p-legacy");
+    }
+  });
+
+  it.each([
+    "if(not style(--app-text: red and (--app-focus-ring)): #2468ac)",
+    "if(not style(--app-text: red or --app-focus-ring): #2468ac)",
+    "if(supports(--flag: var(--app-focus-ring)): #2468ac)",
+    "if(supports(--flag: if(style(--app-focus-ring): red)) and style(--app-text): #2468ac)",
+  ])(
+    "accepts legacy values whose style() text is not a query (%s)",
+    (value) => {
+      for (const scheme of ["light", "dark"] as const) {
+        setPluginSdkDeclaration("p-legacy", {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+        const d = window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+          accent: schemePair(scheme, value, "#123456"),
+        });
+        expect(
+          chatExtensions.getThemeTokenSnapshot().accent?.value[scheme],
+        ).toBe(value);
+        d.dispose();
+        expect(chatExtensions.getThemeTokenSnapshot().accent).toBeUndefined();
+      }
+    },
+  );
+
   it("accepts acyclic if(style()) values on legacy roles", () => {
     setPluginSdkDeclaration("p-legacy", {
       version: "1.2.0",
