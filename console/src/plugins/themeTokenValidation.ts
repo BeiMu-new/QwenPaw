@@ -449,14 +449,18 @@ function collectStyleQueryProperties(
 }
 
 /**
- * Walk a `style()` argument range as a boolean expression.
+ * Walk a `style()` argument range by grammar context.
  *
- * The range is split into `and` / `or` tests.  A test is either a
- * parenthesised group (recursed), a `: value` property test, or a test that
- * may hold a range comparison (`var(--app-fill) = 1`,
- * `0 < if(style(--app-fill): 1) < 2`).  Only functions that are operands of a
- * comparison at their own expression level are evaluated text; a function
- * standing alone in a boolean test (`style(var(--app-fill))`) is not a query.
+ * The first structural token at this level decides the whole range:
+ * - a `:` after a property name is a property test whose declaration value
+ *   runs to the end of the range;
+ * - a comparison operator (`=`, `<`, `>`) turns the range into a range
+ *   comparison whose operands are evaluated values — functions inside count,
+ *   and a parenthesised operand is value text so bare names in it read
+ *   nothing;
+ * - otherwise the range is a boolean list of tests separated by `and` / `or`,
+ *   where a standalone function is not evaluated and a parenthesised group is
+ *   walked recursively.
  */
 function collectStyleExpression(
   tokens: CSSToken[],
@@ -464,14 +468,18 @@ function collectStyleExpression(
   end: number,
   addReference: (name: string) => void,
 ): void {
-  const colon = levelColonIndex(tokens, start, end);
-  if (colon !== -1) {
-    const nameIndex = previousTokenIndex(tokens, colon - 1, start);
+  const operator = findStyleLevelOperator(tokens, start, end);
+  if (operator !== null && operator.kind === "colon") {
+    const nameIndex = previousTokenIndex(tokens, operator.index - 1, start);
     const nameToken = nameIndex === -1 ? undefined : tokens[nameIndex];
     if (nameToken !== undefined && isTokenIdent(nameToken)) {
       addReference(nameToken[4].value);
     }
-    collectValueReferences(tokens, colon + 1, end, addReference);
+    collectValueReferences(tokens, operator.index + 1, end, addReference);
+    return;
+  }
+  if (operator !== null) {
+    collectRangeOperands(tokens, start, end, addReference);
     return;
   }
 
@@ -495,12 +503,12 @@ function collectStyleExpression(
   collectStyleTestChunk(tokens, chunkStart, end, addReference);
 }
 
-/** First top-level `:` in [start, end), or -1. */
-function levelColonIndex(
+/** First structural token of this `style()` level: a `:` or a comparison. */
+function findStyleLevelOperator(
   tokens: CSSToken[],
   start: number,
   end: number,
-): number {
+): { kind: "colon" | "comparison"; index: number } | null {
   let index = start;
   while (index < end) {
     const token = tokens[index];
@@ -508,10 +516,13 @@ function levelColonIndex(
       index = matchingCloseParen(tokens, index) + 1;
       continue;
     }
-    if (isTokenColon(token)) return index;
+    if (isTokenColon(token)) return { kind: "colon", index };
+    if (isTokenDelim(token) && isComparisonOperator(token[1])) {
+      return { kind: "comparison", index };
+    }
     index += 1;
   }
-  return -1;
+  return null;
 }
 
 /** Nearest non-whitespace token index at or before `index`, or -1. */
@@ -555,40 +566,18 @@ function collectStyleTestChunk(
     }
   }
 
-  if (hasRangeComparison(tokens, first, end)) {
-    collectRangeOperands(tokens, first, end, addReference);
-    return;
-  }
-
   collectBooleanTestTokens(tokens, first, end, addReference);
-}
-
-/** Do the tokens at this level carry a comparison operator (`=`, `<`, `>`)? */
-function hasRangeComparison(
-  tokens: CSSToken[],
-  start: number,
-  end: number,
-): boolean {
-  let index = start;
-  while (index < end) {
-    const token = tokens[index];
-    if (isTokenFunction(token) || isTokenOpenParen(token)) {
-      index = matchingCloseParen(tokens, index) + 1;
-      continue;
-    }
-    if (isTokenDelim(token) && isComparisonOperator(token[1])) {
-      return true;
-    }
-    index += 1;
-  }
-  return false;
 }
 
 function isComparisonOperator(value: string): boolean {
   return value === "=" || value === "<" || value === ">";
 }
 
-/** Operands of a range comparison: functions here are evaluated text. */
+/**
+ * Operands of a range comparison: functions are evaluated text and a bare
+ * custom property name is a property read.  A parenthesised operand is value
+ * text (`(--app-fill)`), so only functions inside it count.
+ */
 function collectRangeOperands(
   tokens: CSSToken[],
   start: number,
@@ -611,7 +600,7 @@ function collectRangeOperands(
     }
     if (isTokenOpenParen(token)) {
       const close = matchingCloseParen(tokens, index);
-      collectStyleExpression(
+      collectValueReferences(
         tokens,
         index + 1,
         Math.min(close, end),
