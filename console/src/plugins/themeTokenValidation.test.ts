@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
-  COLOUR_THEME_TOKENS,
   SHAPE_COLOUR_THEME_TOKENS,
   SHAPE_LENGTH_THEME_TOKENS,
   SHAPE_SHADOW_THEME_TOKENS,
@@ -237,16 +236,28 @@ describe("validateShapeThemeTokenValue", () => {
     expect(findThemeTokenReferences("var(--app-Focus-ring)")).toEqual([]);
   });
 
+  it("collects var() references split by CSS comments", () => {
+    expect(findThemeTokenReferences("var(/* note */ --app-fill)")).toEqual([
+      "fill",
+    ]);
+    expect(findThemeTokenReferences("var(--app-fill /* note */)")).toEqual([
+      "fill",
+    ]);
+    expect(
+      findThemeTokenReferences("var(/* note */ --app-focus-ring, #fff)"),
+    ).toEqual(["focus-ring"]);
+    // A commented-out reference is not a reference.
+    expect(findThemeTokenReferences("#fff /* var(--app-fill) */")).toEqual([]);
+  });
+
   it("keeps the built-in reference table in sync with tokens.css", () => {
     const css = readFileSync(
       join(process.cwd(), "src", "styles", "tokens.css"),
       "utf8",
-    );
-    const colourRoles = new Set<string>(Object.values(COLOUR_THEME_TOKENS));
+    ).replace(/\/\*[\s\S]*?\*\//g, " ");
     const expected: Record<string, string[]> = {};
     for (const match of css.matchAll(/--app-([a-z0-9-]+)\s*:\s*([^;]+);/g)) {
       const name = match[1];
-      if (!colourRoles.has(name)) continue;
       const refs = findThemeTokenReferences(match[2]);
       if (refs.length === 0) continue;
       const bucket = (expected[name] ??= []);

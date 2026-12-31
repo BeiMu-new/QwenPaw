@@ -571,6 +571,104 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     ).toThrow(/circular var\(\) reference/);
   });
 
+  it("rejects a cycle that closes through an internal tokens.css alias", () => {
+    // tokens.css: --app-state-active-bg: var(--app-fill).
+    // A: surface -> state-active-bg, B: fill -> surface.
+    setPluginSdkDeclaration("p-a", {
+      version: "1.2.0",
+      capabilities: ["themeTokens"],
+    });
+    setPluginSdkDeclaration("p-b", {
+      version: "1.3.0",
+      capabilities: ["themeShapeTokens"],
+    });
+    window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+      surface: {
+        light: "var(--app-state-active-bg)",
+        dark: "var(--app-state-active-bg)",
+      },
+    });
+    expect(() =>
+      window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        fill: {
+          light: "var(--app-surface)",
+          dark: "var(--app-surface)",
+        },
+      }),
+    ).toThrow(/circular var\(\) reference/);
+    const snap = chatExtensions.getThemeTokenSnapshot();
+    expect(snap.surface?.pluginId).toBe("p-a");
+    expect(snap.fill).toBeUndefined();
+  });
+
+  it.each(["light", "dark"] as const)(
+    "rejects an internal-alias cycle exposed after a stacked override is disposed (%s)",
+    (scheme) => {
+      for (const plugin of ["p-a", "p-b", "p-c"]) {
+        setPluginSdkDeclaration(plugin, {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+      }
+      window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+        surface: schemePair(scheme, "var(--app-state-active-bg)", "#ffffff"),
+      });
+      const top = window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        surface: { light: "#fefefe", dark: "#010101" },
+      });
+      top.dispose();
+      const snap = chatExtensions.getThemeTokenSnapshot();
+      expect(snap.surface?.pluginId).toBe("p-a");
+      expect(() =>
+        window.QwenPaw.chat!.theme.overrideTokens("p-c", {
+          fill: schemePair(scheme, "var(--app-surface)", "#000000"),
+        }),
+      ).toThrow(/circular var\(\) reference/);
+    },
+  );
+
+  it("rejects a cycle hidden behind a CSS comment in a legacy var() reference", () => {
+    setPluginSdkDeclaration("p-a", {
+      version: "1.2.0",
+      capabilities: ["themeTokens"],
+    });
+    setPluginSdkDeclaration("p-b", {
+      version: "1.3.0",
+      capabilities: ["themeShapeTokens"],
+    });
+    window.QwenPaw.chat!.theme.overrideTokens("p-a", {
+      accent: {
+        light: "var(/* note */ --app-fill)",
+        dark: "var(/* note */ --app-fill)",
+      },
+    });
+    expect(() =>
+      window.QwenPaw.chat!.theme.overrideTokens("p-b", {
+        fill: {
+          light: "var(--app-accent)",
+          dark: "var(--app-accent)",
+        },
+      }),
+    ).toThrow(/circular var\(\) reference/);
+  });
+
+  it("keeps accepting a legacy chain through an internal alias within old roles", () => {
+    setPluginSdkDeclaration("legacy-alias", {
+      version: "1.2.0",
+      capabilities: ["themeTokens"],
+    });
+    const d = window.QwenPaw.chat!.theme.overrideTokens("legacy-alias", {
+      accent: {
+        light: "var(--app-state-selected-bg)",
+        dark: "var(--app-state-selected-bg)",
+      },
+    });
+    expect(chatExtensions.getThemeTokenSnapshot().accent?.value.light).toBe(
+      "var(--app-state-selected-bg)",
+    );
+    d.dispose();
+  });
+
   it("allows an old-role-only reference chain without a G2 role", () => {
     setPluginSdkDeclaration("legacy-chain", {
       version: "1.2.0",

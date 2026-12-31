@@ -201,13 +201,19 @@ const SHADOW_TOKEN_NAMES: ReadonlySet<string> = new Set(
 );
 
 /**
- * Built-in `var()` references between the overridable colour roles declared
- * in `console/src/styles/tokens.css` (light and dark blocks combined).  An
- * override replaces one role's declaration; every other role keeps its
- * built-in value, so these edges are always possible in the effective graph
- * and the cycle check has to include them too.  The rejection rule built on
- * top of this table is limited to cycles that contain a new Group 2 colour
- * role (see `assertThemeTokenReferenceAcyclic`), so keeping the full built-in
+ * Built-in `var()` references between `--app-*` custom properties declared
+ * in `console/src/styles/tokens.css` (light and dark blocks combined).
+ *
+ * The table covers every property whose value references another token, not
+ * only the overridable roles: internal aliases such as `state-active-bg`
+ * (-> `fill`) or `nav-selected-bg` (-> `accent-soft`) are valid `var()`
+ * targets for an override, so a cycle can close through them
+ * (`surface -> state-active-bg -> fill -> surface`).  An override replaces
+ * one role's declaration; every other property keeps its built-in value, so
+ * these edges are always possible in the effective graph and the cycle check
+ * has to include them too.  The rejection rule built on top of this table is
+ * limited to cycles that contain a new Group 2 colour role (see
+ * `assertThemeTokenReferenceAcyclic`), so keeping the full built-in
  * information does not narrow the historical behaviour of the 37 old roles.
  * Kept in sync with the stylesheet by `themeTokenValidation.test.ts`.
  */
@@ -222,18 +228,54 @@ export const BUILTIN_THEME_TOKEN_REFERENCES: Readonly<
   "accent-soft-hover": ["accent-hover"],
   "accent-text": ["accent"],
   "focus-ring": ["accent-text"],
+  "font-body": ["font-scale"],
+  "font-caption": ["font-scale"],
+  "font-secondary": ["font-scale"],
+  "font-subtitle": ["font-scale"],
+  "font-title": ["font-scale"],
+  glass: ["surface"],
+  "hit-target": ["hit-desktop", "hit-touch"],
+  "icon-box": ["font-scale"],
+  "icon-button": ["font-scale"],
+  "icon-default": ["font-scale"],
+  "icon-lg": ["font-scale"],
+  "icon-md": ["font-scale"],
+  "icon-sm": ["font-scale"],
+  "icon-xs": ["font-scale"],
+  "nav-selected-bg": ["accent-soft"],
+  "nav-selected-bg-hover": ["accent-soft-hover"],
+  "nav-selected-text": ["accent", "accent-text"],
+  "selected-bg": ["accent-soft"],
+  "selected-bg-hover": ["accent-soft-hover"],
+  "selected-border": ["accent-border"],
+  "state-active-bg": ["fill"],
+  "state-hover-bg": ["fill-subtle"],
+  "state-selected-bg": ["selected-bg"],
+  "state-selected-border": ["selected-border"],
 };
 
 /**
+ * CSS comments may appear between two tokens, including inside a `var()`
+ * call.  Legacy role values accept any non-empty string, so comments there
+ * are reachable input and the reference scan has to drop them (a comment
+ * becomes a space so it cannot join two tokens into a new name).
+ */
+const CSS_COMMENT = /\/\*[\s\S]*?\*\//g;
+
+/**
  * Every `--app-<role>` name referenced by a value, including `var()` calls
- * that carry a fallback (`var(--app-focus-ring, #fff)`).  A fallback
- * reference still participates in the cycle check.  CSS function names are
- * case-insensitive (`VAR(`, `VaR(`), while custom-property names are
- * case-sensitive — so only the `var` part accepts case variants.
+ * that carry a fallback (`var(--app-focus-ring, #fff)`) and references split
+ * by CSS comments.  A fallback reference still participates in the cycle
+ * check.  CSS function names are case-insensitive (`VAR(`, `VaR(`), while
+ * custom-property names are case-sensitive — so only the `var` part accepts
+ * case variants.
  */
 export function findThemeTokenReferences(value: string): string[] {
   const pattern = /[Vv][Aa][Rr]\(\s*--app-([a-z0-9-]+)\s*(?:,|\))/g;
-  return Array.from(value.matchAll(pattern), (match) => match[1]);
+  return Array.from(
+    value.replace(CSS_COMMENT, " ").matchAll(pattern),
+    (match) => match[1],
+  );
 }
 
 /** Strip only the ASCII spaces CSS treats as whitespace around a value. */
