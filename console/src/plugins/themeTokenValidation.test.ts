@@ -488,6 +488,45 @@ describe("validateShapeThemeTokenValue", () => {
     }
   });
 
+  it("only evaluates functions that are range comparison operands", () => {
+    const rows: Array<[string, string[]]> = [
+      ["if(style(var(--app-focus-ring)): red; else: #2468ac)", []],
+      [
+        "if(style((calc(var(--app-focus-ring))) or (--app-text)): #2468ac)",
+        ["text"],
+      ],
+      [
+        "if(style((if(style(--app-focus-ring = 1): 1)) or (--app-text)): #2468ac)",
+        ["text"],
+      ],
+      ["if(style((var(--app-focus-ring)) or (1 = 1)): #2468ac)", []],
+      ["if(style(var(--app-fill)): red; else: #2468ac)", []],
+      ["if(style((calc(var(--app-fill))) or (--app-text)): #2468ac)", ["text"]],
+      [
+        "if(style((if(style(--app-fill = 1): 1)) or (--app-text)): #2468ac)",
+        ["text"],
+      ],
+      ["if(style((var(--app-fill)) or (1 = 1)): #2468ac)", []],
+      [
+        "if(style((var(--app-fill) = 1) or (--app-text)): #2468ac)",
+        ["fill", "text"],
+      ],
+      ["if(style(0 < if(style(--app-fill): 1) < 2): #2468ac)", ["fill"]],
+      [
+        "if(style(1 = if(style(--app-state-active-bg): 1)): #2468ac)",
+        ["state-active-bg"],
+      ],
+      [
+        "if(style(1 = var(--missing, if(style(--app-fill): 1))): #2468ac)",
+        ["fill"],
+      ],
+      ["if(style(1 = if(style(--app-text): 1)): #2468ac)", ["text"]],
+    ];
+    for (const [value, expected] of rows) {
+      expect(findThemeTokenReferences(value)).toEqual(expected);
+    }
+  });
+
   it("keeps #var() and escaped function names out of the references", () => {
     // `#var` is a hash token; `x\+var` is a function named "x+var".
     expect(

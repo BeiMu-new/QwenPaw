@@ -1138,6 +1138,155 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     },
   );
 
+  it.each([
+    "if(style(var(--app-focus-ring)): red; else: #2468ac)",
+    "if(style((calc(var(--app-focus-ring))) or (--app-text)): #2468ac)",
+    "if(style((if(style(--app-focus-ring = 1): 1)) or (--app-text)): #2468ac)",
+    "if(style((var(--app-focus-ring)) or (1 = 1)): #2468ac)",
+  ])(
+    "accepts a legacy accent whose style() function is not a range operand (%s)",
+    (value) => {
+      for (const scheme of ["light", "dark"] as const) {
+        setPluginSdkDeclaration("p-legacy", {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+        const d = window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+          accent: schemePair(scheme, value, "#123456"),
+        });
+        expect(
+          chatExtensions.getThemeTokenSnapshot().accent?.value[scheme],
+        ).toBe(value);
+        d.dispose();
+        expect(chatExtensions.getThemeTokenSnapshot().accent).toBeUndefined();
+      }
+    },
+  );
+
+  it.each([
+    "if(style(var(--app-fill)): red; else: #2468ac)",
+    "if(style((calc(var(--app-fill))) or (--app-text)): #2468ac)",
+    "if(style((if(style(--app-fill = 1): 1)) or (--app-text)): #2468ac)",
+    "if(style((var(--app-fill)) or (1 = 1)): #2468ac)",
+  ])(
+    "accepts a standalone style() function and keeps the fill chain acyclic (%s)",
+    (value) => {
+      for (const scheme of ["light", "dark"] as const) {
+        for (const path of ["direct", "dispose", "disposeAll"] as const) {
+          setPluginSdkDeclaration("p-legacy", {
+            version: "1.2.0",
+            capabilities: ["themeTokens"],
+          });
+          setPluginSdkDeclaration("p-upper", {
+            version: "1.3.0",
+            capabilities: ["themeTokens", "themeShapeTokens"],
+          });
+          setPluginSdkDeclaration("p-new", {
+            version: "1.3.0",
+            capabilities: ["themeTokens", "themeShapeTokens"],
+          });
+          window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+            surface: schemePair(scheme, value, "#123456"),
+          });
+          const upper =
+            path === "direct"
+              ? null
+              : window.QwenPaw.chat!.theme.overrideTokens("p-upper", {
+                  surface: { light: "#abcdef", dark: "#fedcba" },
+                });
+          const d = window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+            fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+          });
+          if (path === "dispose") upper?.dispose();
+          if (path === "disposeAll") {
+            window.QwenPaw.chat!.disposeAll("p-upper");
+          }
+          expect(
+            chatExtensions.getThemeTokenSnapshot().fill?.value[scheme],
+          ).toBe("var(--app-surface)");
+          d.dispose();
+          window.QwenPaw.chat!.disposeAll("p-legacy");
+          window.QwenPaw.chat!.disposeAll("p-new");
+        }
+      }
+    },
+  );
+
+  it.each([
+    "if(style((var(--app-fill) = 1) or (--app-text)): #2468ac)",
+    "if(style(0 < if(style(--app-fill): 1) < 2): #2468ac)",
+    "if(style(1 = if(style(--app-state-active-bg): 1)): #2468ac)",
+    "if(style(1 = var(--missing, if(style(--app-fill): 1))): #2468ac)",
+  ])(
+    "still rejects a real range comparison cycle on every path (%s)",
+    (value) => {
+      for (const scheme of ["light", "dark"] as const) {
+        for (const path of ["direct", "dispose", "disposeAll"] as const) {
+          setPluginSdkDeclaration("p-legacy", {
+            version: "1.2.0",
+            capabilities: ["themeTokens"],
+          });
+          setPluginSdkDeclaration("p-upper", {
+            version: "1.3.0",
+            capabilities: ["themeTokens", "themeShapeTokens"],
+          });
+          setPluginSdkDeclaration("p-new", {
+            version: "1.3.0",
+            capabilities: ["themeTokens", "themeShapeTokens"],
+          });
+          window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+            surface: schemePair(scheme, value, "#123456"),
+          });
+          const upper =
+            path === "direct"
+              ? null
+              : window.QwenPaw.chat!.theme.overrideTokens("p-upper", {
+                  surface: { light: "#abcdef", dark: "#fedcba" },
+                });
+          expect(() =>
+            window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+              fill: schemePair(scheme, "var(--app-surface)", "#345678"),
+            }),
+          ).toThrow(/circular var\(\) reference/);
+          expect(chatExtensions.getThemeTokenSnapshot().fill).toBeUndefined();
+          if (path === "dispose") upper?.dispose();
+          if (path === "disposeAll") {
+            window.QwenPaw.chat!.disposeAll("p-upper");
+          }
+          window.QwenPaw.chat!.disposeAll("p-legacy");
+          window.QwenPaw.chat!.disposeAll("p-new");
+        }
+      }
+    },
+  );
+
+  it.each([
+    ["if(style(0 < if(style(--app-fill): 1) < 2): #2468ac)", "#aabbcc"],
+    ["if(style(1 = if(style(--app-text): 1)): #2468ac)", "var(--app-surface)"],
+  ])("accepts an acyclic range comparison (%s)", (value, fillValue) => {
+    for (const scheme of ["light", "dark"] as const) {
+      setPluginSdkDeclaration("p-legacy", {
+        version: "1.2.0",
+        capabilities: ["themeTokens"],
+      });
+      setPluginSdkDeclaration("p-new", {
+        version: "1.3.0",
+        capabilities: ["themeTokens", "themeShapeTokens"],
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+        surface: schemePair(scheme, value, "#123456"),
+      });
+      window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+        fill: schemePair(scheme, fillValue, "#345678"),
+      });
+      expect(chatExtensions.getThemeTokenSnapshot().fill?.value[scheme]).toBe(
+        fillValue,
+      );
+      window.QwenPaw.chat!.disposeAll("p-legacy");
+      window.QwenPaw.chat!.disposeAll("p-new");
+    }
+  });
+
   it("accepts acyclic if(style()) values on legacy roles", () => {
     setPluginSdkDeclaration("p-legacy", {
       version: "1.2.0",
