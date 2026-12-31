@@ -8,6 +8,15 @@
  * rejected.
  */
 import {
+  isTokenCloseParen,
+  isTokenComma,
+  isTokenFunction,
+  isTokenIdent,
+  isTokenWhiteSpaceOrComment,
+  tokenize,
+  type CSSToken,
+} from "@csstools/css-tokenizer";
+import {
   COLOUR_THEME_TOKENS,
   SHAPE_COLOUR_THEME_TOKENS,
   SHAPE_LENGTH_THEME_TOKENS,
@@ -254,172 +263,47 @@ export const BUILTIN_THEME_TOKEN_REFERENCES: Readonly<
   "state-selected-border": ["selected-border"],
 };
 
-/** CSS whitespace, as the CSS tokenizer defines it. */
-function isCssWhitespace(char: string): boolean {
-  return (
-    char === " " ||
-    char === "\t" ||
-    char === "\n" ||
-    char === "\r" ||
-    char === "\f"
-  );
-}
-
-/** Characters that continue a CSS identifier (letters, digits, `-`, `_`). */
-function isCssIdentifierChar(char: string): boolean {
-  const code = char.charCodeAt(0);
-  return (
-    (code >= 0x30 && code <= 0x39) ||
-    (code >= 0x41 && code <= 0x5a) ||
-    (code >= 0x61 && code <= 0x7a) ||
-    char === "-" ||
-    char === "_" ||
-    code >= 0x80
-  );
-}
-
-/**
- * Consume one CSS escape sequence starting at its backslash and return the
- * character it stands for: `\66 `, `\000066` and `\f` all decode to `f`, an
- * optional single whitespace terminates a hex escape, and a backslash before
- * any other character quotes that character.  Unusable escapes become
- * U+FFFD, following CSS Syntax.
- */
-function readCssEscape(
-  value: string,
-  index: number,
-): { char: string; next: number } {
-  let cursor = index + 1;
-  if (cursor >= value.length) return { char: "\uFFFD", next: cursor };
-  let hex = "";
-  while (
-    hex.length < 6 &&
-    cursor < value.length &&
-    /[0-9a-fA-F]/.test(value[cursor])
-  ) {
-    hex += value[cursor];
+/** Index of the first token at or after `index` that carries content. */
+function nextTokenIndex(tokens: CSSToken[], index: number): number {
+  let cursor = index;
+  while (cursor < tokens.length && isTokenWhiteSpaceOrComment(tokens[cursor])) {
     cursor += 1;
-  }
-  if (hex === "") {
-    return { char: value[cursor], next: cursor + 1 };
-  }
-  if (cursor < value.length && isCssWhitespace(value[cursor])) cursor += 1;
-  const code = Number.parseInt(hex, 16);
-  return {
-    char: code === 0 || code > 0x10ffff ? "\uFFFD" : String.fromCodePoint(code),
-    next: cursor,
-  };
-}
-
-/** Skip a comment; an unclosed comment runs to the end of the value. */
-function skipCssComment(value: string, index: number): number {
-  const end = value.indexOf("*/", index + 2);
-  return end === -1 ? value.length : end + 2;
-}
-
-/** Skip a quoted string, honouring backslash escapes inside it. */
-function skipCssString(value: string, index: number): number {
-  const quote = value[index];
-  let cursor = index + 1;
-  while (cursor < value.length) {
-    const char = value[cursor];
-    if (char === "\\") {
-      cursor += 2;
-      continue;
-    }
-    cursor += 1;
-    if (char === quote) return cursor;
   }
   return cursor;
 }
 
-/** Skip whitespace and comments between tokens. */
-function skipWhitespaceAndComments(value: string, index: number): number {
-  let cursor = index;
-  while (cursor < value.length) {
-    if (isCssWhitespace(value[cursor])) {
-      cursor += 1;
-      continue;
-    }
-    if (value[cursor] === "/" && value[cursor + 1] === "*") {
-      cursor = skipCssComment(value, cursor);
-      continue;
-    }
-    break;
-  }
-  return cursor;
-}
-
-/** Read a custom-property name with its CSS escapes decoded. */
-function readCustomPropertyName(
-  value: string,
-  index: number,
-): { name: string; next: number } {
-  let cursor = index;
-  let name = "";
-  while (cursor < value.length) {
-    const char = value[cursor];
-    if (char === "\\") {
-      const escape = readCssEscape(value, cursor);
-      name += escape.char;
-      cursor = escape.next;
-      continue;
-    }
-    if (!isCssIdentifierChar(char)) break;
-    name += char;
-    cursor += 1;
-  }
-  return { name, next: cursor };
-}
-
 /**
- * Every `--app-<role>` name referenced by a value, following CSS syntax:
- * comments are skipped anywhere, quoted strings are text rather than
- * references, `var()` fallbacks are scanned, function names are
- * case-insensitive (`VAR(`, `VaR(`), and identifier escapes decode to their
- * character (`var(--app-\66 ill)` is `var(--app-fill)` — a legacy colour
- * role accepts any non-empty value, so its text can contain both).
- * Custom-property names are case-sensitive, so `var(--app-Fill)` matches
- * nothing.  A fallback reference still participates in the cycle check.
+ * Every `--app-<role>` name referenced by a value, parsed with the CSS Syntax
+ * tokenizer so the rules match the browser's: comments and quoted strings are
+ * not references, function names are case-insensitive and may be escaped
+ * (`VAR(`, `v\61 r(`), identifier escapes decode inside custom-property
+ * names (`var(\2d -app-fill)` and a hex escape closed by a newline both reach
+ * `--app-fill`), and `#var(` / `x\+var(` are a hash token and another
+ * function name rather than `var()`.  Custom-property names are
+ * case-sensitive, so `var(--app-Fill)` matches nothing.  Fallbacks are part
+ * of the token stream, so a nested reference still participates in the cycle
+ * check.
  */
 export function findThemeTokenReferences(value: string): string[] {
+  const tokens = tokenize({ css: value });
   const references: string[] = [];
-  let cursor = 0;
-  while (cursor < value.length) {
-    const char = value[cursor];
-    if (char === "/" && value[cursor + 1] === "*") {
-      cursor = skipCssComment(value, cursor);
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (!isTokenFunction(token) || token[4].value.toLowerCase() !== "var") {
       continue;
     }
-    if (char === '"' || char === "'") {
-      cursor = skipCssString(value, cursor);
-      continue;
+    const nameIndex = nextTokenIndex(tokens, index + 1);
+    const name = tokens[nameIndex];
+    if (!isTokenIdent(name)) continue;
+    const terminator = tokens[nextTokenIndex(tokens, nameIndex + 1)];
+    if (!isTokenComma(terminator) && !isTokenCloseParen(terminator)) continue;
+    const property = name[4].value;
+    if (
+      property.startsWith("--app-") &&
+      /^[a-z0-9-]+$/.test(property.slice(6))
+    ) {
+      references.push(property.slice(6));
     }
-    const previous = cursor === 0 ? "" : value[cursor - 1];
-    const startsVarFunction =
-      (char === "v" || char === "V") &&
-      value.slice(cursor, cursor + 3).toLowerCase() === "var" &&
-      value[cursor + 3] === "(" &&
-      (cursor === 0 || (!isCssIdentifierChar(previous) && previous !== "\\"));
-    if (!startsVarFunction) {
-      cursor += 1;
-      continue;
-    }
-    let probe = skipWhitespaceAndComments(value, cursor + 4);
-    if (value[probe] !== "-" || value[probe + 1] !== "-") {
-      cursor += 1;
-      continue;
-    }
-    const { name, next } = readCustomPropertyName(value, probe);
-    probe = skipWhitespaceAndComments(value, next);
-    if (value[probe] !== "," && value[probe] !== ")") {
-      cursor += 1;
-      continue;
-    }
-    if (name.startsWith("--app-") && /^[a-z0-9-]+$/.test(name.slice(6))) {
-      references.push(name.slice(6));
-    }
-    cursor = probe;
   }
   return references;
 }

@@ -287,6 +287,33 @@ describe("validateShapeThemeTokenValue", () => {
     ]);
   });
 
+  it("decodes escaped function names and property prefixes", () => {
+    // \61 = "a" and \2d = "-": CSS reads these as the same var() call.
+    expect(findThemeTokenReferences("v\\61 r(--app-fill)")).toEqual(["fill"]);
+    expect(findThemeTokenReferences("V\\000061R(--app-fill)")).toEqual([
+      "fill",
+    ]);
+    expect(findThemeTokenReferences("var(\\2d -app-fill)")).toEqual(["fill"]);
+    expect(findThemeTokenReferences("var(\\2d\\2d app-fill)")).toEqual([
+      "fill",
+    ]);
+    // A hex escape is closed by one newline, CRLF included.
+    expect(findThemeTokenReferences("var(--app-\\66\r\nill)")).toEqual([
+      "fill",
+    ]);
+    expect(findThemeTokenReferences("var(--app-\\66\rill)")).toEqual(["fill"]);
+  });
+
+  it("keeps #var() and escaped function names out of the references", () => {
+    // `#var` is a hash token; `x\+var` is a function named "x+var".
+    expect(
+      findThemeTokenReferences("var(--app-text, #var(--app-focus-ring))"),
+    ).toEqual(["text"]);
+    expect(
+      findThemeTokenReferences("var(--app-text, x\\+var(--app-focus-ring))"),
+    ).toEqual(["text"]);
+  });
+
   it("keeps the built-in reference table in sync with tokens.css", () => {
     const css = readFileSync(
       join(process.cwd(), "src", "styles", "tokens.css"),

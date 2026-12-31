@@ -506,6 +506,71 @@ describe("window.QwenPaw.chat.theme / sender", () => {
     expect(snap["focus-ring"]).toBeUndefined();
   });
 
+  it.each(["light", "dark"] as const)(
+    "rejects cycles spelled with CSS escapes and newlines (%s)",
+    (scheme) => {
+      // Legacy roles accept any non-empty text, so a legacy colour can spell
+      // its var() call with a function-name escape, a custom-property escape,
+      // or a hex escape closed by a CRLF newline.  The G2 role then points
+      // back at the legacy one.
+      for (const spelling of [
+        "v\\61 r(--app-fill)",
+        "var(\\2d -app-fill)",
+        "var(--app-\\66\r\nill)",
+      ]) {
+        setPluginSdkDeclaration("p-legacy", {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+        setPluginSdkDeclaration("p-upper", {
+          version: "1.2.0",
+          capabilities: ["themeTokens"],
+        });
+        setPluginSdkDeclaration("p-new", {
+          version: "1.3.0",
+          capabilities: ["themeTokens", "themeShapeTokens"],
+        });
+        window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+          surface: schemePair(scheme, spelling, "#334455"),
+        });
+        window.QwenPaw.chat!.theme.overrideTokens("p-upper", {
+          surface: { light: "#abcdef", dark: "#fedcba" },
+        });
+        expect(() =>
+          window.QwenPaw.chat!.theme.overrideTokens("p-new", {
+            fill: schemePair(scheme, "var(--app-surface)", "#334455"),
+          }),
+        ).toThrow(/circular var\(\) reference/);
+        window.QwenPaw.chat!.disposeAll("p-legacy");
+        window.QwenPaw.chat!.disposeAll("p-upper");
+      }
+    },
+  );
+
+  it("accepts legacy values whose fallback only looks like a var() call", () => {
+    // `#var(...)` is a hash token and `x\+var(...)` a function named
+    // `x+var`; neither is a var() reference, so no cycle is reported.
+    setPluginSdkDeclaration("p-legacy", {
+      version: "1.2.0",
+      capabilities: ["themeTokens"],
+    });
+    const d = window.QwenPaw.chat!.theme.overrideTokens("p-legacy", {
+      accent: {
+        light: "var(--app-text, #var(--app-focus-ring))",
+        dark: "var(--app-text, x\\+var(--app-focus-ring))",
+      },
+    });
+    const snap = chatExtensions.getThemeTokenSnapshot();
+    expect(snap.accent?.value.light).toBe(
+      "var(--app-text, #var(--app-focus-ring))",
+    );
+    expect(snap.accent?.value.dark).toBe(
+      "var(--app-text, x\\+var(--app-focus-ring))",
+    );
+    d.dispose();
+    expect(chatExtensions.getThemeTokenSnapshot().accent).toBeUndefined();
+  });
+
   it("allows a legacy plugin that overrides a built-in chain together", () => {
     // SDK 1.2.0 plugin, themeTokens only: accent -> accent-text plus a
     // literal accent-text in the same registration.  The literal covers the
